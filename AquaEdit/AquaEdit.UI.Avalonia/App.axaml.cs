@@ -1,6 +1,4 @@
-﻿using AquaEdit.UI.Avalonia.ViewModels;
 using AquaEdit.UI.Avalonia.Views;
-
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
@@ -9,25 +7,18 @@ namespace AquaEdit.UI.Avalonia;
 
 public partial class App : Application
 {
-    public override void Initialize()
-    {
-        AvaloniaXamlLoader.Load(this);
-    }
+    public override void Initialize() => AvaloniaXamlLoader.Load(this);
 
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new MainWindow
+            var window = new MainWindow();
+            desktop.MainWindow = window;
+            window.Opened += async (_, _) =>
             {
-                DataContext = new MainViewModel()
-            };
-        }
-        else if (ApplicationLifetime is ISingleViewApplicationLifetime singleViewPlatform)
-        {
-            singleViewPlatform.MainView = new MainView
-            {
-                DataContext = new MainViewModel()
+                foreach (var path in desktop.Args ?? [])
+                    await window.Main.OpenFileAsync(path);
             };
         }
 

@@ -1,24 +1,22 @@
-﻿using System;
-
+using AquaEdit.UI.Avalonia.Services;
 using Avalonia;
-using Avalonia.ReactiveUI;
+using ReactiveUI.Avalonia;
 
 namespace AquaEdit.UI.Avalonia.Desktop;
 
-class Program
+internal static class Program
 {
-    // Initialization code. Don't use any Avalonia, third-party APIs or any
-    // SynchronizationContext-reliant code before AppMain is called: things aren't initialized
-    // yet and stuff might break.
+    // Don't use Avalonia or anything that needs a SynchronizationContext before the app has started.
     [STAThread]
-    public static void Main(string[] args) => BuildAvaloniaApp()
-        .StartWithClassicDesktopLifetime(args);
+    public static void Main(string[] args) => BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
 
-    // Avalonia configuration, don't remove; also used by visual designer.
-    public static AppBuilder BuildAvaloniaApp()
-        => AppBuilder.Configure<App>()
-            .UsePlatformDetect()
-            .WithInterFont()
-            .LogToTrace()
-            .UseReactiveUI();
+    // Also used by the visual designer.
+    public static AppBuilder BuildAvaloniaApp() => AppBuilder.Configure<App>()
+        .UsePlatformDetect()
+#if DEBUG
+        .WithDeveloperTools()
+#endif
+        .WithInterFont()
+        .LogToTrace()
+        .UseReactiveUI(builder => builder.WithExceptionHandler(new CommandErrors()));
 }

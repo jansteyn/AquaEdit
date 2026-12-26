@@ -1,0 +1,251 @@
+using System.Text;
+using AquaEdit.Core;
+
+namespace AquaEdit.Tests;
+
+public sealed class TextBufferTests : IDisposable
+{
+    private static readonly CancellationToken Token = TestContext.Current.CancellationToken;
+    private static readonly BufferOptions Tiny = new(MaxWindows: 2, WindowSizeMegabytes: 1);
+
+    private readonly string _folder = Directory.CreateTempSubdirectory("aquaedit-tests-").FullName;
+
+    public void Dispose() => Directory.Delete(_folder, recursive: true);
+
+    private string Write(byte[] content, string name = "file.txt")
+    {
+        var path = Path.Combine(_folder, name);
+        File.WriteAllBytes(path, content);
+        return path;
+    }
+
+    private string Write(string content) => Write(Encoding.UTF8.GetBytes(content));
+
+    private static string All(TextBuffer buffer) => buffer.Snapshot.GetText(0, buffer.Length);
+
+    [Fact]
+    public async Task Every_line_reads_back_across_evicted_windows()
+    {
+        const int count = 200_000;
+        var path = Write(string.Concat(Enumerable.Range(0, count).Select(i => $"line {i:D8} abcdé\n")));
+        using var buffer = await TextBuffer.OpenAsync(path, Tiny, cancellationToken: Token);
+
+        Assert.Equal(count + 1, buffer.LineCount);
+        for (var i = 0; i < count; i++)
+            Assert.Equal($"line {i:D8} abcdé", buffer.Snapshot.GetLine(i).Text);
+        Assert.Equal("", buffer.Snapshot.GetLine(count).Text);
+    }
+
+    [Fact]
+    public async Task Parallel_reads_are_consistent_while_windows_are_evicted()
+    {
+        const int count = 200_000;
+        var path = Write(string.Concat(Enumerable.Range(0, count).Select(i => $"line {i:D8} abcdefgh\n")));
+        using var buffer = await TextBuffer.OpenAsync(path, new BufferOptions(1, 1), cancellationToken: Token);
+        var snapshot = buffer.Snapshot;
+
+        Parallel.For(0, 20_000, i =>
+        {
+            var line = i * 7919L % count;
+            Assert.Equal($"line {line:D8} abcdefgh", snapshot.GetLine(line).Text);
+        });
+    }
+
+    [Fact]
+    public async Task Empty_file_opens_edits_and_saves()
+    {
+        var path = Write([]);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        Assert.Equal(1, buffer.LineCount);
+        buffer.Replace(0, 0, "hi");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal("hi"u8.ToArray(), File.ReadAllBytes(path));
+        buffer.Replace(0, 2, "");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Empty(File.ReadAllBytes(path));
+        Assert.Equal(1, buffer.LineCount);
+    }
+
+    public static TheoryData<byte[], string> Files => new()
+    {
+        { "a\nb\n"u8.ToArray(), "UTF-8" },
+        { "a\r\nb\r\n\r\nno newline at end"u8.ToArray(), "UTF-8" },
+        { [0xEF, 0xBB, 0xBF, (byte)'a', (byte)'\n', 0xC3, 0xA9], "UTF-8 with BOM" },
+        { [0xFF, 0xFE, .. Encoding.Unicode.GetBytes("a\r\nĊ\n😀b")], "UTF-16 LE" },
+        { [0xFE, 0xFF, .. Encoding.BigEndianUnicode.GetBytes("a\r\nĊ\n😀b")], "UTF-16 BE" },
+        { [(byte)'c', 0xE9, (byte)'\n', 0xFF, 0x80], "ISO-8859-1" },
+        { [0xFF, 0xFE, (byte)'a'], "ISO-8859-1" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Files))]
+    public async Task Saving_keeps_encoding_and_line_endings_byte_for_byte(byte[] content, string encoding)
+    {
+        var path = Write(content);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        Assert.Equal(encoding, buffer.Encoding.Name);
+
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal(content, File.ReadAllBytes(path));
+
+        buffer.Replace(0, 0, "x");
+        buffer.Undo();
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal(content, File.ReadAllBytes(path));
+        Assert.Equal([path], Directory.GetFiles(_folder));
+    }
+
+    [Fact]
+    public async Task Invalid_bytes_past_the_detection_sample_survive_an_edit()
+    {
+        byte[] content = [.. Encoding.ASCII.GetBytes(new string('a', 70_000) + "\n"), 0xFF, (byte)'b', (byte)'c'];
+        var path = Write(content);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        Assert.Equal("UTF-8", buffer.Encoding.Name);
+        var offset = buffer.Snapshot.GetOffset(new TextPosition(1, 2));
+        buffer.Replace(offset, 0, "é");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal([.. content[..^1], 0xC3, 0xA9, (byte)'c'], File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task Line_numbers_follow_edits_and_new_lines_match_the_file()
+    {
+        var path = Write("one\r\ntwo\r\nthree");
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        var end = buffer.Replace(buffer.Snapshot.GetOffset(new TextPosition(1, 1)), 1, "X\nY\r\nZ");
+
+        Assert.Equal("one\r\ntX\r\nY\r\nZo\r\nthree", All(buffer));
+        Assert.Equal(5, buffer.LineCount);
+        Assert.Equal(new TextPosition(3, 1), buffer.Snapshot.GetPosition(end));
+        Assert.Equal("Zo", buffer.Snapshot.GetLine(3).Text);
+    }
+
+    [Fact]
+    public async Task Random_edits_match_a_plain_string_through_undo_redo_and_saves()
+    {
+        var random = new Random(1234);
+        var model = string.Concat(Enumerable.Range(0, 5_000).Select(i => $"row {i}\n"));
+        var path = Write(model);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        var history = new List<string> { model };
+
+        for (var i = 0; i < 600; i++)
+        {
+            var offset = random.Next(model.Length + 1);
+            var length = Math.Min(random.Next(20), model.Length - offset);
+            var text = random.Next(3) == 0 ? "" : $"<{i}\n>";
+            if (length == 0 && text == "")
+                continue;
+            model = model.Remove(offset, length).Insert(offset, text);
+            buffer.Replace(offset, length, text);
+            history.Add(model);
+            if (i % 200 == 199)
+                await buffer.SaveAsync(path, cancellationToken: Token);
+        }
+
+        Assert.Equal(model, All(buffer));
+        var lines = model.Split('\n');
+        Assert.Equal(lines.Length, buffer.LineCount);
+        for (var i = 0; i < lines.Length; i++)
+            Assert.Equal(lines[i], buffer.Snapshot.GetLine(i).Text);
+
+        for (var i = history.Count - 2; i >= 0; i--)
+        {
+            Assert.NotNull(buffer.Undo());
+            Assert.Equal(history[i], All(buffer));
+        }
+        Assert.False(buffer.CanUndo);
+        while (buffer.CanRedo)
+            buffer.Redo();
+        Assert.Equal(model, All(buffer));
+    }
+
+    [Fact]
+    public void Typing_undoes_as_one_step_and_tracks_unsaved_changes()
+    {
+        using var buffer = TextBuffer.CreateEmpty(newLine: "\n");
+        long at = 0;
+        foreach (var c in "hello")
+            at = buffer.Replace(at, 0, c.ToString(), extendLastEdit: true);
+        Assert.True(buffer.IsDirty);
+        Assert.Equal(0, buffer.Undo());
+        Assert.False(buffer.IsDirty);
+        Assert.Equal(5, buffer.Redo());
+        Assert.Equal("hello", All(buffer));
+    }
+
+    [Fact]
+    public async Task Undoing_past_a_save_and_editing_stays_dirty()
+    {
+        var path = Write("abc");
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 1, "x");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.False(buffer.IsDirty);
+        buffer.Undo();
+        Assert.Equal("abc", All(buffer));
+        Assert.True(buffer.IsDirty);
+        buffer.Replace(0, 0, "y");
+        Assert.True(buffer.IsDirty);
+        buffer.Undo();
+        Assert.True(buffer.IsDirty);
+    }
+
+    [Fact]
+    public async Task Failed_save_leaves_file_and_document_usable()
+    {
+        var path = Write("abc\n");
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 0, "x");
+        var folder = Directory.CreateDirectory(Path.Combine(_folder, "taken")).FullName;
+
+        await Assert.ThrowsAnyAsync<Exception>(() => buffer.SaveAsync(folder, cancellationToken: Token));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => buffer.SaveAsync(path, cancellationToken: cancelled.Token));
+
+        Assert.Equal("abc\n", File.ReadAllText(path));
+        Assert.Equal("xabc\n", All(buffer));
+        Assert.True(buffer.IsDirty);
+        Assert.Equal([path], Directory.GetFiles(_folder));
+    }
+
+    [Fact]
+    public async Task Save_as_moves_the_document_to_the_new_file()
+    {
+        var path = Write("abc");
+        var other = Path.Combine(_folder, "other.txt");
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(3, 0, "d");
+        await buffer.SaveAsync(other, cancellationToken: Token);
+        Assert.Equal(other, buffer.FilePath);
+        Assert.Equal("abc", File.ReadAllText(path));
+        Assert.Equal("abcd", File.ReadAllText(other));
+        Assert.False(buffer.HasChangedOnDisk());
+        File.Delete(path); // no longer mapped
+    }
+
+    [Fact]
+    public async Task Text_the_encoding_cannot_store_is_refused()
+    {
+        var path = Write([0xE9, (byte)'\n']);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        Assert.Throws<NotSupportedException>(() => buffer.Replace(0, 0, "€"));
+        Assert.False(buffer.IsDirty);
+    }
+
+    [Fact]
+    public async Task Very_long_line_is_cut_for_display_but_kept_on_save()
+    {
+        var content = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("é", 400_000)) + "\nend");
+        var path = Write(content);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        var line = buffer.Snapshot.GetLine(0);
+        Assert.True(line.IsTruncated);
+        Assert.Equal(TextSnapshot.MaxLineBytes / 2, line.Text.Length);
+        Assert.Equal("end", buffer.Snapshot.GetLine(1).Text);
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal(content, File.ReadAllBytes(path));
+    }
+}

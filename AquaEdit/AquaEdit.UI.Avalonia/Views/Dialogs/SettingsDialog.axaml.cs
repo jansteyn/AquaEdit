@@ -1,27 +1,22 @@
-using Avalonia.Controls;
-using Avalonia.ReactiveUI;
 using AquaEdit.UI.Avalonia.ViewModels;
-using ReactiveUI;
-using System;
-using System.Reactive.Disposables;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
 
 namespace AquaEdit.UI.Avalonia.Views.Dialogs;
 
-public partial class SettingsDialog : ReactiveWindow<SettingsViewModel>
+public partial class SettingsDialog : Window
 {
-    public SettingsDialog()
+    public SettingsDialog() => InitializeComponent();
+
+    private SettingsViewModel? Settings => DataContext as SettingsViewModel;
+
+    private void OnReset(object? sender, RoutedEventArgs e) => Settings?.Reset();
+    private void OnApply(object? sender, RoutedEventArgs e) => Settings?.Apply();
+    private void OnCancel(object? sender, RoutedEventArgs e) => Close();
+
+    private void OnOk(object? sender, RoutedEventArgs e)
     {
-        InitializeComponent();
-
-        this.WhenActivated(disposables =>
-        {
-            // Handle OK command
-            ViewModel?.OkCommand.Subscribe(_ => Close())
-                .DisposeWith(disposables);
-
-            // Handle Cancel command
-            ViewModel?.CancelCommand.Subscribe(_ => Close())
-                .DisposeWith(disposables);
-        });
+        Settings?.Apply();
+        Close();
     }
 }

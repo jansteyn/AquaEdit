@@ -9,10 +9,21 @@ public class PluginManager : IPluginHost
 {
     private readonly List<IEditorPlugin> _loadedPlugins = new();
     private readonly Dictionary<string, Action<TextBuffer>> _commands = new();
+    private readonly List<string> _log = [];
     private TextBuffer? _activeBuffer;
 
     public IReadOnlyList<IEditorPlugin> LoadedPlugins => _loadedPlugins.AsReadOnly();
-    public TextBuffer? ActiveBuffer => _activeBuffer;
+    public TextBuffer? ActiveBuffer
+    {
+        get => _activeBuffer;
+        set => _activeBuffer = value;
+    }
+
+    /// <summary>Raised with text a plugin wants to show to the user</summary>
+    public event Action<string>? Notification;
+
+    /// <summary>Everything logged so far, including plugins that failed to load</summary>
+    public IReadOnlyList<string> Log => _log;
 
     /// <summary>
     /// Discovers plugins from a directory
@@ -104,14 +115,12 @@ public class PluginManager : IPluginHost
 
     public void ShowNotification(string message)
     {
-        // This would be hooked up to the UI layer
-        Console.WriteLine($"[Notification] {message}");
+        Notification?.Invoke(message);
     }
 
     public void LogMessage(string message)
     {
-        // This would be hooked up to a logging system
-        Console.WriteLine($"[PluginManager] {message}");
+        _log.Add(message);
     }
 
     /// <summary>

@@ -1,50 +1,56 @@
+using System.Globalization;
 using AquaEdit.Core;
 using ReactiveUI;
-using System;
-using System.Collections.ObjectModel;
-using System.IO;
-using System.Reactive;
-using System.Reactive.Disposables;
-using System.Reactive.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace AquaEdit.UI.Avalonia.ViewModels;
 
 /// <summary>
-/// ViewModel for a single editor document
+/// One open document: its text, caret, selection and scroll position. All editing goes through here;
+/// the text view only draws it and forwards input.
 /// </summary>
-public class EditorViewModel : ViewModelBase, IDisposable
+public sealed class EditorViewModel : ViewModelBase, IDisposable
 {
-    private readonly TextBuffer _textBuffer;
-    private readonly UndoRedoManager _undoRedoManager;
-    private readonly SearchEngine _searchEngine;
-    
-    private string? _filePath;
-    private string? _fileName;
+    private const int MaxClipboardBytes = 64 * 1024 * 1024;
+
+    private readonly string _untitledName;
+    private int _desiredColumn;
+    private bool _isAllSelected;
     private bool _isDirty;
-    private bool _isLoading;
-    private int _loadingProgress;
-    private int _lineCount;
-    private int _currentLine;
-    private int _currentColumn;
-    private string _statusText;
-    private ObservableCollection<string> _visibleLines;
-    private int _firstVisibleLine;
-    private int _visibleLineCount = 50;
-    private CancellationTokenSource? _searchCancellation;
+    private bool _isReadOnly;
+    private string _message = "Ready";
 
-    public string? FilePath
+    public EditorViewModel(TextBuffer buffer, string untitledName = "Untitled")
     {
-        get => _filePath;
-        private set => this.RaiseAndSetIfChanged(ref _filePath, value);
+        Buffer = buffer;
+        _untitledName = untitledName;
+        buffer.Changed += OnBufferChanged;
     }
 
-    public string? FileName
-    {
-        get => _fileName;
-        private set => this.RaiseAndSetIfChanged(ref _fileName, value);
-    }
+    public TextBuffer Buffer { get; }
+    public TextSnapshot Snapshot => Buffer.Snapshot;
+    public string? FilePath => Buffer.FilePath;
+    public string FileName => FilePath is null ? _untitledName : Path.GetFileName(FilePath);
+    public string EncodingName => Buffer.Encoding.Name;
+    public string LineEnding => Buffer.NewLine == "\n" ? "LF" : "CRLF";
+    public string SizeText => $"{Snapshot.LineCount:N0} lines, {FormatSize(Snapshot.Length)}";
+    public string PositionText => $"Ln {Caret.Line + 1:N0}, Col {Caret.Column + 1:N0}";
+
+    public TextPosition Caret { get; private set; }
+
+    /// <summary>The other end of the selection; equal to <see cref="Caret"/> when nothing is selected.</summary>
+    public TextPosition Anchor { get; private set; }
+
+    public bool HasSelection => Caret != Anchor;
+    public TextPosition SelectionStart => Caret < Anchor ? Caret : Anchor;
+    public TextPosition SelectionEnd => Caret < Anchor ? Anchor : Caret;
+
+    /// <summary>First visible line and horizontal scroll, kept per document so tabs remember them.</summary>
+    public long TopLine { get; set; }
+    public double HorizontalOffset { get; set; }
+
+    /// <summary>Matches to highlight. Only valid for <see cref="HighlightedSnapshot"/>.</summary>
+    public IReadOnlyList<SearchMatch> Highlights { get; private set; } = [];
+    public TextSnapshot? HighlightedSnapshot { get; private set; }
 
     public bool IsDirty
     {
@@ -52,336 +58,326 @@ public class EditorViewModel : ViewModelBase, IDisposable
         private set => this.RaiseAndSetIfChanged(ref _isDirty, value);
     }
 
-    public bool IsLoading
+    /// <summary>Set while the document is being saved or replaced in the background.</summary>
+    public bool IsReadOnly
     {
-        get => _isLoading;
-        private set => this.RaiseAndSetIfChanged(ref _isLoading, value);
+        get => _isReadOnly;
+        set => this.RaiseAndSetIfChanged(ref _isReadOnly, value);
     }
 
-    public int LoadingProgress
+    public string Message
     {
-        get => _loadingProgress;
-        private set => this.RaiseAndSetIfChanged(ref _loadingProgress, value);
+        get => _message;
+        set => this.RaiseAndSetIfChanged(ref _message, value);
     }
 
-    public int LineCount
+    /// <summary>The view should redraw.</summary>
+    public event EventHandler? Invalidated;
+
+    /// <summary>The caret moved and should be scrolled into view.</summary>
+    public event EventHandler? CaretMoved;
+
+    private void OnBufferChanged(object? sender, EventArgs e)
     {
-        get => _lineCount;
-        private set => this.RaiseAndSetIfChanged(ref _lineCount, value);
+        IsDirty = Buffer.IsDirty;
+        _isAllSelected = false;
+        Caret = Clamp(Caret);
+        Anchor = Clamp(Anchor);
+        this.RaisePropertyChanged(nameof(FilePath));
+        this.RaisePropertyChanged(nameof(FileName));
+        this.RaisePropertyChanged(nameof(SizeText));
+        this.RaisePropertyChanged(nameof(PositionText));
+        Invalidated?.Invoke(this, EventArgs.Empty);
     }
 
-    public int CurrentLine
+    public void SetHighlights(TextSnapshot? snapshot, IReadOnlyList<SearchMatch> matches)
     {
-        get => _currentLine;
-        set => this.RaiseAndSetIfChanged(ref _currentLine, value);
+        HighlightedSnapshot = snapshot;
+        Highlights = matches;
+        Invalidated?.Invoke(this, EventArgs.Empty);
     }
 
-    public int CurrentColumn
+    // Caret and selection
+
+    private TextPosition Clamp(TextPosition position)
     {
-        get => _currentColumn;
-        set => this.RaiseAndSetIfChanged(ref _currentColumn, value);
+        var line = Math.Clamp(position.Line, 0, Snapshot.LineCount - 1);
+        return new TextPosition(line, Math.Clamp(position.Column, 0, LineLength(line)));
     }
 
-    public string StatusText
+    private string Line(long line) => Snapshot.GetLine(line).Text;
+    private int LineLength(long line) => Line(line).Length;
+
+    public void MoveTo(TextPosition position, bool select = false) => MoveTo(position, select, keepColumn: false);
+
+    private void MoveTo(TextPosition position, bool select, bool keepColumn)
     {
-        get => _statusText;
-        private set => this.RaiseAndSetIfChanged(ref _statusText, value);
+        _isAllSelected = false;
+        Caret = Clamp(position);
+        if (!select)
+            Anchor = Caret;
+        if (!keepColumn)
+            _desiredColumn = Caret.Column;
+        this.RaisePropertyChanged(nameof(PositionText));
+        Invalidated?.Invoke(this, EventArgs.Empty);
+        CaretMoved?.Invoke(this, EventArgs.Empty);
     }
 
-    public ObservableCollection<string> VisibleLines
+    public void Select(TextPosition anchor, TextPosition caret)
     {
-        get => _visibleLines;
-        private set => this.RaiseAndSetIfChanged(ref _visibleLines, value);
+        Anchor = Clamp(anchor);
+        MoveTo(caret, select: true);
     }
 
-    public int FirstVisibleLine
+    public void SelectRange(long offset, long length) =>
+        Select(Snapshot.GetPosition(offset), Snapshot.GetPosition(offset + length));
+
+    public void SelectAll()
     {
-        get => _firstVisibleLine;
-        set
+        // The caret jumps to the end, but the view should stay where it is.
+        // The flag covers a last line too long to show, whose real end has no position.
+        _isAllSelected = true;
+        Anchor = default;
+        Caret = Clamp(new TextPosition(Snapshot.LineCount - 1, int.MaxValue));
+        this.RaisePropertyChanged(nameof(PositionText));
+        Invalidated?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void SelectWordAt(TextPosition position)
+    {
+        position = Clamp(position);
+        var text = Line(position.Line);
+        if (text.Length == 0)
         {
-            if (this.RaiseAndSetIfChanged(ref _firstVisibleLine, value) == value)
+            MoveTo(position);
+            return;
+        }
+
+        var kind = KindOf(text[Math.Min(position.Column, text.Length - 1)]);
+        var start = Math.Min(position.Column, text.Length - 1);
+        var end = start;
+        while (start > 0 && KindOf(text[start - 1]) == kind)
+            start--;
+        while (end < text.Length && KindOf(text[end]) == kind)
+            end++;
+        Select(position with { Column = start }, position with { Column = end });
+    }
+
+    public void SelectLine(long line) => Select(
+        new TextPosition(line, 0),
+        line < Snapshot.LineCount - 1 ? new TextPosition(line + 1, 0) : new TextPosition(line, int.MaxValue));
+
+    public void MoveLeft(bool select, bool byWord)
+    {
+        if (HasSelection && !select)
+            MoveTo(SelectionStart);
+        else
+            MoveTo(Before(Caret, byWord), select);
+    }
+
+    public void MoveRight(bool select, bool byWord)
+    {
+        if (HasSelection && !select)
+            MoveTo(SelectionEnd);
+        else
+            MoveTo(After(Caret, byWord), select);
+    }
+
+    public void MoveVertically(long lines, bool select)
+    {
+        var line = Math.Clamp(Caret.Line + lines, 0, Snapshot.LineCount - 1);
+        MoveTo(SnapToCharacter(new TextPosition(line, _desiredColumn)), select, keepColumn: true);
+    }
+
+    public void MoveToLineStart(bool select)
+    {
+        var text = Line(Caret.Line);
+        var indent = text.Length - text.AsSpan().TrimStart().Length;
+        MoveTo(Caret with { Column = Caret.Column == indent ? 0 : indent }, select);
+    }
+
+    public void MoveToLineEnd(bool select) => MoveTo(Caret with { Column = int.MaxValue }, select);
+    public void MoveToStart(bool select) => MoveTo(default, select);
+    public void MoveToEnd(bool select) => MoveTo(new TextPosition(Snapshot.LineCount - 1, int.MaxValue), select);
+
+    private TextPosition SnapToCharacter(TextPosition position)
+    {
+        position = Clamp(position);
+        var text = Line(position.Line);
+        return position.Column < text.Length && position.Column > 0 && char.IsLowSurrogate(text[position.Column])
+            ? position with { Column = position.Column - 1 }
+            : position;
+    }
+
+    private TextPosition Before(TextPosition position, bool byWord)
+    {
+        if (position.Column == 0)
+            return position.Line == 0 ? position : new TextPosition(position.Line - 1, LineLength(position.Line - 1));
+
+        var text = Line(position.Line);
+        var column = position.Column;
+        if (byWord)
+        {
+            while (column > 0 && KindOf(text[column - 1]) == CharKind.Space)
+                column--;
+            if (column > 0)
             {
-                LoadVisibleLines();
+                var kind = KindOf(text[column - 1]);
+                while (column > 0 && KindOf(text[column - 1]) == kind)
+                    column--;
             }
+            return position with { Column = column };
         }
-    }
 
-    // Reactive Commands
-    public ReactiveCommand<Unit, Unit> SaveCommand { get; }
-    public ReactiveCommand<Unit, Unit> SaveAsCommand { get; }
-    public ReactiveCommand<Unit, Unit> UndoCommand { get; }
-    public ReactiveCommand<Unit, Unit> RedoCommand { get; }
-    public ReactiveCommand<int, Unit> GoToLineCommand { get; }
-    public ReactiveCommand<Unit, Unit> CloseCommand { get; }
-
-    // Observables
-    public IObservable<bool> CanUndo { get; }
-    public IObservable<bool> CanRedo { get; }
-    public IObservable<bool> CanSave { get; }
-
-    public EditorViewModel()
-    {
-        _textBuffer = new TextBuffer();
-        _undoRedoManager = new UndoRedoManager(_textBuffer);
-        _searchEngine = new SearchEngine(_textBuffer);
-        _statusText = "Ready";
-        _visibleLines = new ObservableCollection<string>();
-
-        // Set up reactive observables
-        CanUndo = this.WhenAnyValue(x => x._undoRedoManager.CanUndo)
-            .ObserveOn(RxApp.MainThreadScheduler);
-
-        CanRedo = this.WhenAnyValue(x => x._undoRedoManager.CanRedo)
-            .ObserveOn(RxApp.MainThreadScheduler);
-
-        CanSave = this.WhenAnyValue(x => x.IsDirty)
-            .ObserveOn(RxApp.MainThreadScheduler);
-
-        // Initialize commands
-        SaveCommand = ReactiveCommand.CreateFromTask(
-            SaveAsync,
-            CanSave,
-            RxApp.MainThreadScheduler);
-
-        SaveAsCommand = ReactiveCommand.CreateFromTask(
-            SaveAsAsync,
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        UndoCommand = ReactiveCommand.Create(
-            Undo,
-            CanUndo,
-            RxApp.MainThreadScheduler);
-
-        RedoCommand = ReactiveCommand.Create(
-            Redo,
-            CanRedo,
-            RxApp.MainThreadScheduler);
-
-        GoToLineCommand = ReactiveCommand.Create<int>(
-            GoToLine,
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        CloseCommand = ReactiveCommand.Create(
-            () => { },
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        // Subscribe to property changes for status updates
-        this.WhenAnyValue(
-                x => x.CurrentLine,
-                x => x.CurrentColumn,
-                x => x.LineCount,
-                (line, col, count) => $"Ln {line + 1}, Col {col + 1} | {count:N0} lines")
-            .Subscribe(status => StatusText = status)
-            .DisposeWith(Disposables);
-
-        // Handle command errors
-        SaveCommand.ThrownExceptions
-            .Subscribe(ex => StatusText = $"Save failed: {ex.Message}")
-            .DisposeWith(Disposables);
-
-        UndoCommand.ThrownExceptions
-            .Subscribe(ex => StatusText = $"Undo failed: {ex.Message}")
-            .DisposeWith(Disposables);
-
-        RedoCommand.ThrownExceptions
-            .Subscribe(ex => StatusText = $"Redo failed: {ex.Message}")
-            .DisposeWith(Disposables);
-    }
-
-    /// <summary>
-    /// Opens a file asynchronously with progress reporting
-    /// </summary>
-    public async Task OpenFileAsync(string filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath))
+        // Step over a whole visible character, such as an emoji or a letter with accents.
+        var from = Math.Max(0, column - 64);
+        if (from > 0 && char.IsLowSurrogate(text[from]))
+            from--;
+        while (true)
         {
-            StatusText = "Invalid file path";
-            throw new ArgumentException("File path cannot be null or empty", nameof(filePath));
+            var next = from + StringInfo.GetNextTextElementLength(text.AsSpan(from));
+            if (next >= column)
+                return position with { Column = from };
+            from = next;
+        }
+    }
+
+    private TextPosition After(TextPosition position, bool byWord)
+    {
+        var text = Line(position.Line);
+        var column = position.Column;
+        if (column >= text.Length)
+            return position.Line == Snapshot.LineCount - 1 ? position : new TextPosition(position.Line + 1, 0);
+
+        if (byWord)
+        {
+            var kind = KindOf(text[column]);
+            while (column < text.Length && KindOf(text[column]) == kind)
+                column++;
+            while (column < text.Length && KindOf(text[column]) == CharKind.Space)
+                column++;
+            return position with { Column = column };
         }
 
+        return position with { Column = column + StringInfo.GetNextTextElementLength(text.AsSpan(column)) };
+    }
+
+    private enum CharKind { Space, Word, Symbol }
+
+    private static CharKind KindOf(char c) =>
+        char.IsWhiteSpace(c) ? CharKind.Space
+        : char.IsLetterOrDigit(c) || c == '_' || char.IsSurrogate(c) || char.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark ? CharKind.Word
+        : CharKind.Symbol;
+
+    // Editing
+
+    public (long Offset, long Length) SelectedRange()
+    {
+        if (_isAllSelected)
+            return (0, Snapshot.Length);
+        var start = Snapshot.GetOffset(SelectionStart);
+        return (start, HasSelection ? Snapshot.GetOffset(SelectionEnd) - start : 0);
+    }
+
+    /// <summary>Replaces the selection, or inserts at the caret.</summary>
+    public void Insert(string text, bool isTyping = false)
+    {
+        var (offset, length) = SelectedRange();
+        Replace(offset, length, text, isTyping && length == 0);
+    }
+
+    public void InsertTab(int tabSize, bool useSpaces) =>
+        Insert(useSpaces ? new string(' ', tabSize - Caret.Column % tabSize) : "\t", isTyping: true);
+
+    public void Replace(long offset, long length, string text, bool isTyping = false)
+    {
+        if (IsReadOnly)
+            return;
         try
         {
-            IsLoading = true;
-            LoadingProgress = 0;
-            StatusText = $"Opening {System.IO.Path.GetFileName(filePath)}...";
-
-            var progress = new Progress<int>(value => 
-            {
-                LoadingProgress = value;
-                StatusText = $"Loading... {value}%";
-            });
-
-            await _textBuffer.OpenFileAsync(filePath, progress, CancellationToken.None);
-
-            FilePath = filePath;
-            FileName = System.IO.Path.GetFileName(filePath);
-            LineCount = _textBuffer.LineCount;
-            IsDirty = false;
-
-            LoadVisibleLines();
-            
-            var fileSize = new System.IO.FileInfo(filePath).Length;
-            var fileSizeStr = FormatFileSize(fileSize);
-            StatusText = $"Opened {FileName} ({LineCount:N0} lines, {fileSizeStr})";
+            var end = Buffer.Replace(offset, length, text, isTyping); // changes Snapshot
+            MoveTo(Snapshot.GetPosition(end));
         }
-        catch (FileNotFoundException ex)
+        catch (NotSupportedException ex)
         {
-            StatusText = $"File not found: {System.IO.Path.GetFileName(filePath)}";
-            throw new FileNotFoundException($"The file could not be found: {filePath}", ex);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            StatusText = $"Access denied: {System.IO.Path.GetFileName(filePath)}";
-            throw new UnauthorizedAccessException($"You do not have permission to access this file: {filePath}", ex);
-        }
-        catch (IOException ex)
-        {
-            StatusText = $"I/O error: {ex.Message}";
-            throw new IOException($"An I/O error occurred while opening the file: {filePath}", ex);
-        }
-        catch (OutOfMemoryException ex)
-        {
-            StatusText = "File too large - out of memory";
-            throw new OutOfMemoryException($"Insufficient memory to open file: {filePath}", ex);
-        }
-        catch (OperationCanceledException)
-        {
-            StatusText = "File opening cancelled";
-            throw;
-        }
-        catch (Exception ex)
-        {
-            StatusText = $"Error: {ex.Message}";
-            throw new ApplicationException($"An unexpected error occurred while opening the file: {filePath}", ex);
-        }
-        finally
-        {
-            IsLoading = false;
-            LoadingProgress = 0;
+            Message = ex.Message;
         }
     }
 
-    /// <summary>
-    /// Saves the current file
-    /// </summary>
-    private async Task SaveAsync()
+    public void Backspace(bool byWord)
     {
-        if (string.IsNullOrEmpty(FilePath))
+        if (HasSelection)
+            Insert("");
+        else if (Caret.Column == 0 && Caret.Line > 0)
+            DeleteLineEnding(Caret.Line - 1);
+        else
+            DeleteBetween(Before(Caret, byWord), Caret);
+    }
+
+    public void Delete(bool byWord)
+    {
+        if (HasSelection)
         {
-            await SaveAsAsync();
+            Insert("");
             return;
         }
 
-        try
-        {
-            StatusText = "Saving...";
-            await _textBuffer.SaveAsync(FilePath, CancellationToken.None);
-            IsDirty = false;
-            StatusText = $"Saved {FileName}";
-        }
-        catch (Exception ex)
-        {
-            StatusText = $"Save failed: {ex.Message}";
-            throw;
-        }
+        var line = Snapshot.GetLine(Caret.Line);
+        if (Caret.Column < line.Text.Length)
+            DeleteBetween(Caret, After(Caret, byWord));
+        else if (line.IsTruncated)
+            Message = "This line is too long to edit past this point";
+        else if (Caret.Line < Snapshot.LineCount - 1)
+            DeleteLineEnding(Caret.Line);
     }
 
-    /// <summary>
-    /// Saves the file with a new path
-    /// </summary>
-    private async Task SaveAsAsync()
+    // Uses offsets, because the end of a very long line has no visible position.
+    private void DeleteLineEnding(long line)
     {
-        // This would be triggered by the UI layer providing a file path
-        // For now, it's a placeholder
-        await Task.CompletedTask;
+        var end = Snapshot.GetLineEnd(line);
+        Replace(end, Snapshot.GetLineStart(line + 1) - end, "");
     }
 
-    /// <summary>
-    /// Performs undo operation
-    /// </summary>
-    private void Undo()
+    private void DeleteBetween(TextPosition start, TextPosition end)
     {
-        _undoRedoManager.Undo();
-        IsDirty = true;
-        LoadVisibleLines();
-        StatusText = "Undo";
+        var offset = Snapshot.GetOffset(start);
+        Replace(offset, Snapshot.GetOffset(end) - offset, "");
     }
 
-    /// <summary>
-    /// Performs redo operation
-    /// </summary>
-    private void Redo()
+    public void Undo() => GoToEdit(IsReadOnly ? null : Buffer.Undo());
+    public void Redo() => GoToEdit(IsReadOnly ? null : Buffer.Redo());
+
+    private void GoToEdit(long? offset)
     {
-        _undoRedoManager.Redo();
-        IsDirty = true;
-        LoadVisibleLines();
-        StatusText = "Redo";
+        if (offset is { } at)
+            MoveTo(Snapshot.GetPosition(at));
     }
 
-    /// <summary>
-    /// Navigates to a specific line
-    /// </summary>
-    private void GoToLine(int lineNumber)
+    /// <summary>The selected text, or null if there is none or it is too big for the clipboard.</summary>
+    public string? GetSelectedText()
     {
-        if (lineNumber >= 0 && lineNumber < LineCount)
-        {
-            CurrentLine = lineNumber;
-            FirstVisibleLine = Math.Max(0, lineNumber - _visibleLineCount / 2);
-            StatusText = $"Jumped to line {lineNumber + 1}";
-        }
+        if (!HasSelection)
+            return null;
+        var (offset, length) = SelectedRange();
+        if (length <= MaxClipboardBytes)
+            return Snapshot.GetText(offset, length);
+        Message = $"The selection is too large to copy ({FormatSize(length)}; the limit is {FormatSize(MaxClipboardBytes)})";
+        return null;
     }
 
-    /// <summary>
-    /// Loads visible lines based on current scroll position
-    /// </summary>
-    private void LoadVisibleLines()
+    public static string FormatSize(long bytes)
     {
-        if (_textBuffer.LineCount == 0)
-            return;
-
-        VisibleLines.Clear();
-        var lines = _textBuffer.GetVisibleLines(FirstVisibleLine, _visibleLineCount);
-        
-        foreach (var line in lines)
-        {
-            VisibleLines.Add(line);
-        }
-    }
-
-    /// <summary>
-    /// Applies a text edit
-    /// </summary>
-    public void ApplyEdit(long offset, int length, string newText)
-    {
-        var patch = Patch.Replace(offset, length, newText);
-        _textBuffer.ApplyEdit(patch);
-        _undoRedoManager.Record(patch);
-        IsDirty = true;
-        LoadVisibleLines();
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double size = bytes;
+        var unit = 0;
+        for (; size >= 1024 && unit < units.Length - 1; unit++)
+            size /= 1024;
+        return $"{size:0.##} {units[unit]}";
     }
 
     public void Dispose()
     {
-        _searchCancellation?.Cancel();
-        _searchCancellation?.Dispose();
-        _textBuffer.Dispose();
-        Disposables.Dispose();
-        GC.SuppressFinalize(this);
-    }
-
-    /// <summary>
-    /// Formats file size for display
-    /// </summary>
-    private static string FormatFileSize(long bytes)
-    {
-        string[] sizes = { "B", "KB", "MB", "GB", "TB" };
-        double len = bytes;
-        int order = 0;
-        while (len >= 1024 && order < sizes.Length - 1)
-        {
-            order++;
-            len = len / 1024;
-        }
-        return $"{len:0.##} {sizes[order]}";
+        Buffer.Changed -= OnBufferChanged;
+        Buffer.Dispose();
     }
 }
