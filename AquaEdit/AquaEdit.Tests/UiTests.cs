@@ -199,6 +199,88 @@ public sealed class UiTests : IDisposable
         await CloseAsync(window);
     }
 
+    [AvaloniaTheory]
+    [InlineData("foo", "foofoo", false)]
+    [InlineData("^foo", "foofoo", true)]
+    public async Task Find_next_and_replace_continue_past_the_result_limit(string query, string replacement, bool regex)
+    {
+        var (window, editor) = await OpenAsync(string.Concat(Enumerable.Repeat("foo\n", 5)));
+        var search = window.Main.Search;
+        search.MaxResults = 2;
+        search.UseRegex = regex;
+        search.SearchText = query;
+        await WaitFor(() => search.Status == "1 of the first 2");
+
+        var next = (System.Windows.Input.ICommand)search.FindNextCommand;
+        next.Execute(null);
+        await WaitFor(() => search.Status == "2 of the first 2");
+        next.Execute(null);
+        await WaitFor(() => search.Status == "3 of the first 4");
+        Assert.Equal(new TextPosition(2, 0), editor.SelectionStart);
+
+        // Start again with a fresh list, and replace through all of it.
+        search.SearchText = "";
+        editor.MoveTo(default);
+        search.ReplaceText = replacement;
+        search.SearchText = query;
+        await WaitFor(() => search.Status == "1 of the first 2");
+        for (var i = 1; i <= 5; i++)
+        {
+            ((System.Windows.Input.ICommand)search.ReplaceCommand).Execute(null);
+            var expected = string.Concat(Enumerable.Repeat("foofoo\n", i)) + string.Concat(Enumerable.Repeat("foo\n", 5 - i));
+            await WaitFor(() => Text(editor) == expected && !search.IsSearching);
+        }
+        Assert.Equal("No more matches", search.Status);
+        await CloseAsync(window);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cut_removes_only_what_was_copied(bool edit)
+    {
+        var shell = new SlowClipboardShell();
+        var main = new MainViewModel(shell, new SettingsStore(Path.Combine(_folder, "settings.json")));
+        var path = Path.Combine(_folder, "file.txt");
+        File.WriteAllText(path, "one two three");
+        await main.OpenFileAsync(path);
+        using var editor = main.ActiveEditor!;
+
+        editor.SelectRange(0, 4);
+        ((System.Windows.Input.ICommand)main.CutCommand).Execute(null);
+        Assert.Equal("one ", shell.Copied);
+        if (edit)
+            editor.Replace(0, 0, "x");
+        editor.SelectRange(8, 2);
+        shell.Finish.SetResult();
+        await WaitFor(() => edit ? editor.Message.Contains("nothing was cut") : Text(editor) == "two three");
+        Assert.Equal(edit ? "xone two three" : "two three", Text(editor));
+    }
+
+    private sealed class SlowClipboardShell : IShell
+    {
+        public TaskCompletionSource Finish { get; } = new();
+        public string? Copied { get; private set; }
+
+        public Task SetClipboardTextAsync(string text)
+        {
+            Copied = text;
+            return Finish.Task;
+        }
+
+        public Task<string?> GetClipboardTextAsync() => Task.FromResult<string?>(null);
+        public Task<string?> PickFileToOpenAsync() => Task.FromResult<string?>(null);
+        public Task<string?> PickFileToSaveAsync(string? currentPath) => Task.FromResult<string?>(null);
+        public Task ShowErrorAsync(string title, string message) => throw new InvalidOperationException(message);
+        public Task<bool> ConfirmAsync(string title, string message, string confirmText) => Task.FromResult(true);
+        public Task<UnsavedChoice> AskToSaveAsync(string fileName) => Task.FromResult(UnsavedChoice.Cancel);
+        public Task<long?> AskForLineAsync(GoToLineViewModel viewModel) => Task.FromResult<long?>(null);
+        public Task ShowSettingsAsync(SettingsViewModel viewModel) => Task.CompletedTask;
+        public Task ShowPluginsAsync(PluginManagerViewModel viewModel) => Task.CompletedTask;
+        public Task ShowAboutAsync(AboutViewModel viewModel) => Task.CompletedTask;
+        public void Close() { }
+    }
+
     [AvaloniaFact]
     public async Task Select_all_includes_the_hidden_end_of_a_long_line()
     {

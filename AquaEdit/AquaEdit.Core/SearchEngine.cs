@@ -19,14 +19,19 @@ public static class SearchEngine
 
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>Finds up to <paramref name="limit"/> matches in the background.</summary>
+    /// <summary>Finds up to <paramref name="limit"/> matches at or after <paramref name="from"/> in the background.</summary>
     public static Task<SearchResults> FindAllAsync(
-        TextSnapshot snapshot, SearchQuery query, int limit, IProgress<double>? progress = null, CancellationToken cancellationToken = default) =>
+        TextSnapshot snapshot, SearchQuery query, int limit, IProgress<double>? progress = null, CancellationToken cancellationToken = default,
+        long from = 0) =>
         Task.Run(() =>
         {
             var matches = new List<SearchMatch>();
-            foreach (var match in Find(snapshot, query, null, progress, cancellationToken))
+            // A regex must see the whole line, or anchors such as ^ would match in the middle of it.
+            var start = query.UseRegex && from > 0 ? snapshot.GetLineStart(snapshot.GetPosition(from).Line) : from;
+            foreach (var match in Find(snapshot, query, null, progress, cancellationToken, start))
             {
+                if (match.Offset < from)
+                    continue;
                 if (matches.Count == limit)
                     return new SearchResults(matches, true);
                 matches.Add(match);
@@ -40,7 +45,7 @@ public static class SearchEngine
     /// </summary>
     public static IEnumerable<SearchMatch> Find(
         TextSnapshot snapshot, SearchQuery query, string? replacement = null,
-        IProgress<double>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<double>? progress = null, CancellationToken cancellationToken = default, long start = 0)
     {
         if (query.Text.Length == 0)
             yield break;
@@ -52,7 +57,7 @@ public static class SearchEngine
         var buffer = new byte[(int)Math.Min(ChunkBytes, snapshot.Length)];
         var found = new List<SearchMatch>();
 
-        for (long position = 0; position < snapshot.Length;)
+        for (var position = start; position < snapshot.Length;)
         {
             cancellationToken.ThrowIfCancellationRequested();
 

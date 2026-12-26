@@ -246,6 +246,21 @@ public sealed class TextView : Control
         if (Editor is not { } editor)
             return;
 
+        try
+        {
+            DrawText(context, editor, bounds);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // For example another program has the file locked. Show why, and try again shortly.
+            using var message = Metrics.CreateLayout(ex.Message, GutterForeground);
+            message.Draw(context, new Point(GutterWidth + TextPadding, bounds.Height / 2));
+            DispatcherTimer.RunOnce(InvalidateVisual, TimeSpan.FromSeconds(1));
+        }
+    }
+
+    private void DrawText(DrawingContext context, EditorViewModel editor, Rect bounds)
+    {
         var metrics = Metrics;
         var gutter = GutterWidth;
         var textLeft = gutter + TextPadding;

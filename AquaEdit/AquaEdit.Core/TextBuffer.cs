@@ -271,12 +271,12 @@ public sealed class TextBuffer : IDisposable
         try
         {
             var snapshot = Snapshot;
-            var index = await Task.Run(() =>
+            var (index, diskState) = await Task.Run(() =>
             {
                 var written = Write(snapshot, temporary, progress, cancellationToken);
                 if (!OperatingSystem.IsWindows() && File.Exists(target))
                     File.SetUnixFileMode(temporary, File.GetUnixFileMode(target));
-                return written;
+                return (written, ReadDiskState(temporary));
             }, cancellationToken);
 
             var (undo, redo) = await Task.Run(CopyHistoryToMemory, cancellationToken);
@@ -289,11 +289,12 @@ public sealed class TextBuffer : IDisposable
             }
             catch
             {
-                _file?.Reopen();
+                _file?.TryReopen();
                 throw;
             }
 
-            _file = OpenWithRetry(target, index);
+            // From here on the document is the new file, even if another program keeps it locked for now.
+            _file = MappedFile.OpenSaved(target, diskState.Item1, index, _options);
             _undo.Clear();
             _undo.AddRange(undo);
             _redo.Clear();
@@ -301,7 +302,7 @@ public sealed class TextBuffer : IDisposable
             _savedAt = _undo.LastOrDefault();
             _savedStateLost = false;
             _canExtendLastEdit = false;
-            _diskState = ReadDiskState(target);
+            _diskState = diskState;
             FilePath = path;
             SetRoot(SnapshotOf(_file, Encoding).Root);
         }
@@ -398,21 +399,6 @@ public sealed class TextBuffer : IDisposable
             }
         }
         File.Move(temporary, target, overwrite: true);
-    }
-
-    private MappedFile OpenWithRetry(string path, NewlineIndex index)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                return MappedFile.Open(path, index, _options);
-            }
-            catch (IOException) when (attempt < 10)
-            {
-                Thread.Sleep(50); // virus scanners often hold a new file for a moment
-            }
-        }
     }
 
     private static void TryDelete(string path)

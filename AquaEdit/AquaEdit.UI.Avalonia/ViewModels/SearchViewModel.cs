@@ -7,8 +7,8 @@ namespace AquaEdit.UI.Avalonia.ViewModels;
 /// <summary>Find and replace for whichever document is active.</summary>
 public sealed class SearchViewModel : ViewModelBase
 {
-    /// <summary>How many matches are kept for navigation. Replace All is not limited.</summary>
-    private const int MaxResults = 100_000;
+    /// <summary>How many matches are looked up at a time. Replace All is not limited.</summary>
+    internal int MaxResults { get; set; } = 100_000;
 
     private const string TooFarMessage = "This match is too far into a long line to replace on its own; use Replace All";
 
@@ -136,35 +136,59 @@ public sealed class SearchViewModel : ViewModelBase
             return _matches.Count > 0;
 
         Clear();
+        if (await FindAsync(editor, query, from: 0) is not { } results)
+            return false;
+
+        _matches = [.. results.Matches];
+        _isCapped = results.IsCapped;
+        _resultsFor = (snapshot, query);
+        editor.SetHighlights(snapshot, _matches);
+        if (_matches.Count == 0)
+            Status = "No matches";
+        return _matches.Count > 0;
+    }
+
+    /// <summary>Adds the next matches to a capped list. Returns false if that was cancelled or failed.</summary>
+    private async Task<bool> ExtendAsync(EditorViewModel editor, SearchQuery query, long from)
+    {
+        if (await FindAsync(editor, query, from) is not { } results)
+        {
+            _resultsFor = null; // search again next time
+            return false;
+        }
+
+        _matches.AddRange(results.Matches);
+        _isCapped = results.IsCapped;
+        editor.SetHighlights(editor.Snapshot, _matches);
+        return true;
+    }
+
+    /// <summary>Runs one search and shows its progress. Returns null if it was cancelled, failed or is out of date.</summary>
+    private async Task<SearchResults?> FindAsync(EditorViewModel editor, SearchQuery query, long from)
+    {
+        Cancel();
+        var snapshot = editor.Snapshot;
         var running = _running = new CancellationTokenSource();
         IsSearching = true;
         Status = "Searching…";
         try
         {
-            var progress = new PercentProgress(p => { if (_running == running) Status = $"Searching… {p}%"; });
-            var results = await SearchEngine.FindAllAsync(snapshot, query, MaxResults, progress, running.Token);
-            if (_running != running || editor.Snapshot != snapshot)
-                return false;
-
-            _matches = [.. results.Matches];
-            _isCapped = results.IsCapped;
-            _resultsFor = (snapshot, query);
-            editor.SetHighlights(snapshot, _matches);
-            if (_matches.Count == 0)
-                Status = "No matches";
-            return _matches.Count > 0;
+            // Reports are queued, so the last ones can arrive after the search has finished.
+            var progress = new PercentProgress(p => { if (_running == running && IsSearching) Status = $"Searching… {p}%"; });
+            var results = await SearchEngine.FindAllAsync(snapshot, query, MaxResults, progress, running.Token, from);
+            return _running == running && editor.Snapshot == snapshot ? results : null;
         }
         catch (OperationCanceledException)
         {
             if (_running is null || _running == running)
                 Status = "Search cancelled";
-            return false;
+            return null;
         }
         catch (Exception ex)
         {
             if (_running == running)
                 Status = ex.Message; // most often an incomplete regular expression
-            return false;
+            return null;
         }
         finally
         {
@@ -205,6 +229,10 @@ public sealed class SearchViewModel : ViewModelBase
 
         if (CurrentIndex(editor) is { } current)
         {
+            var last = _matches[^1];
+            if (forward && _isCapped && current == _matches.Count - 1
+                && !await ExtendAsync(editor, Query, last.Offset + last.Length))
+                return;
             GoTo(editor, (current + (forward ? 1 : _matches.Count - 1)) % _matches.Count);
             return;
         }
@@ -253,6 +281,9 @@ public sealed class SearchViewModel : ViewModelBase
             _matches[i] = _matches[i] with { Offset = _matches[i].Offset + change };
         _resultsFor = (editor.Snapshot, query);
         editor.SetHighlights(editor.Snapshot, _matches);
+
+        if (_isCapped && index == _matches.Count && !await ExtendAsync(editor, query, start + length + change))
+            return;
 
         if (_matches.Count > 0)
             GoTo(editor, index % _matches.Count);

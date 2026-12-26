@@ -212,6 +212,76 @@ public sealed class TextBufferTests : IDisposable
     }
 
     [Fact]
+    public async Task Failed_save_after_a_successful_one_leaves_the_document_usable()
+    {
+        var path = Write("one\ntwo\n");
+        var folder = Directory.CreateDirectory(Path.Combine(_folder, "folder")).FullName;
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 0, "a");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.False(buffer.HasChangedOnDisk());
+
+        // A folder cannot be replaced by a file, so this fails at the swap.
+        await Assert.ThrowsAnyAsync<Exception>(() => buffer.SaveAsync(folder, cancellationToken: Token));
+        Assert.Equal("aone\ntwo\n", All(buffer));
+        Assert.Equal(path, buffer.FilePath);
+        Assert.Single(Directory.GetFiles(_folder));
+
+        buffer.Replace(0, 1, "b");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal("bone\ntwo\n", File.ReadAllText(path));
+        buffer.Undo();
+        buffer.Undo();
+        Assert.Equal("one\ntwo\n", All(buffer));
+    }
+
+    [Fact]
+    public async Task Saving_replaces_the_file_in_place_on_windows()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows has File.Replace semantics");
+        var path = Write("one\n");
+        var created = new DateTime(2001, 2, 3, 0, 0, 0, DateTimeKind.Utc);
+        File.SetCreationTimeUtc(path, created);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 0, "a");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal(created, File.GetCreationTimeUtc(path)); // a plain move would lose this and the permissions
+    }
+
+    [Fact]
+    public void Mapping_recovers_when_the_file_becomes_available_again()
+    {
+        var path = Write("hello");
+        using var file = MappedFile.OpenAndIndex(path, Tiny, out _, null, Token);
+        file.Release();
+        File.Move(path, path + ".away");
+        Assert.False(file.TryReopen());
+        Assert.ThrowsAny<IOException>(() => file.Read(0, new byte[5]));
+
+        File.Move(path + ".away", path);
+        var bytes = new byte[5];
+        file.Read(0, bytes);
+        Assert.Equal("hello", Encoding.UTF8.GetString(bytes));
+    }
+
+    [Fact]
+    public void Saved_file_that_is_briefly_unavailable_can_be_read_later()
+    {
+        var path = Path.Combine(_folder, "file.txt");
+        var index = new NewlineIndex(DocumentEncoding.Utf8);
+        index.Append("one\ntwo\n"u8);
+
+        using var missing = MappedFile.OpenSaved(path + ".later", 8, index, Tiny);
+        Assert.ThrowsAny<IOException>(() => missing.Read(0, new byte[8]));
+        File.WriteAllText(path + ".later", "short");
+        Assert.ThrowsAny<IOException>(() => missing.Read(0, new byte[8]));
+        File.WriteAllText(path + ".later", "one\ntwo\n");
+        var bytes = new byte[8];
+        missing.Read(0, bytes);
+        Assert.Equal("one\ntwo\n", Encoding.UTF8.GetString(bytes));
+    }
+
+    [Fact]
     public async Task Save_as_moves_the_document_to_the_new_file()
     {
         var path = Write("abc");

@@ -390,9 +390,17 @@ public sealed class MainViewModel : ViewModelBase
     {
         if (ActiveEditor is not { } editor || editor.GetSelectedText() is not { } text)
             return;
+        var snapshot = editor.Snapshot;
+        var (offset, length) = editor.SelectedRange();
         await _shell.SetClipboardTextAsync(text);
-        if (cut)
-            editor.Insert("");
+        if (!cut)
+            return;
+
+        // The user can keep working while the clipboard is slow, so remove exactly what was copied.
+        if (editor.Snapshot == snapshot)
+            editor.Replace(offset, length, "");
+        else
+            editor.Message = "The text changed while it was being copied, so nothing was cut";
     }
 
     private async Task PasteAsync()
