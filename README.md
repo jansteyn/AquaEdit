@@ -6,7 +6,7 @@ AquaEdit is a text editor for very large files. It maps files into memory a piec
 
 - Opens files of many gigabytes, with quick scrolling and Go to Line
 - Editing with undo and redo; nothing touches the file until you save
-- Saves to a temporary file first, so a failed save leaves the original as it was
+- Saves to a temporary file first, so a failed save does not lose your text
 - Keeps the file's encoding and line endings (UTF-8, UTF-16 and ISO-8859-1)
 - Find and replace, with regular expressions
 - Tabs, light and dark themes, optional auto-save

@@ -36,6 +36,9 @@ public sealed class TextView : Control
     public static readonly StyledProperty<IBrush> HighlightBrushProperty =
         AvaloniaProperty.Register<TextView, IBrush>(nameof(HighlightBrush), new SolidColorBrush(Colors.Orange, 0.35));
 
+    /// <summary>Highlights drawn on one line of right-to-left text, where each takes a slow lookup.</summary>
+    private const int MaxSlowHighlights = 20;
+
     private readonly Dictionary<long, DisplayLine> _lines = [];
     private readonly DispatcherTimer _caretTimer;
     private readonly ImeClient _ime;
@@ -340,7 +343,9 @@ public sealed class TextView : Control
             var from = lineStart + (offsets?[firstColumn] ?? firstColumn);
             var to = lineStart + (offsets?[lastColumn] ?? lastColumn);
 
-            for (var i = FirstEndingAfter(editor.Highlights, from); i < editor.Highlights.Count && editor.Highlights[i].Offset < to; i++)
+            var first = FirstEndingAfter(editor.Highlights, from);
+            var limit = display.IsLeftToRight ? editor.Highlights.Count : Math.Min(editor.Highlights.Count, first + MaxSlowHighlights);
+            for (var i = first; i < limit && editor.Highlights[i].Offset < to; i++)
             {
                 var match = editor.Highlights[i];
                 FillSpan(context, HighlightBrush, display.XOf(ColumnOf(match.Offset - lineStart)),

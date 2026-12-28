@@ -428,6 +428,42 @@ public sealed class TextBufferTests : IDisposable
     }
 
     [Fact]
+    public async Task File_in_a_folder_that_refuses_new_files_can_be_saved_on_windows()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Needs Windows permissions");
+        var folder = Directory.CreateDirectory(Path.Combine(_folder, "fixed")).FullName;
+        var path = Path.Combine(folder, "file.txt");
+        File.WriteAllText(path, "one\ntwo\nthree\n");
+        Run("/deny", "*S-1-1-0:(WD)"); // nobody may create files
+        try
+        {
+            Assert.Throws<UnauthorizedAccessException>(() => File.WriteAllText(Path.Combine(folder, "new"), ""));
+            using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+            buffer.Replace(4, 10, "");
+            await buffer.SaveAsync(path, cancellationToken: Token);
+            Assert.Equal("one\n", File.ReadAllText(path));
+            Assert.False(buffer.IsDirty);
+            Assert.False(buffer.HasChangedOnDisk());
+            buffer.Undo();
+            Assert.Equal("one\ntwo\nthree\n", All(buffer));
+            Assert.Empty(Directory.GetFiles(Path.GetTempPath(), ".file.txt.*.tmp"));
+        }
+        finally
+        {
+            Run("/remove:d", "*S-1-1-0");
+        }
+
+        void Run(params string[] arguments)
+        {
+            using var process = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo("icacls", [folder, .. arguments]) { RedirectStandardOutput = true })!;
+            process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            Assert.Equal(0, process.ExitCode);
+        }
+    }
+
+    [Fact]
     public async Task Saving_as_root_keeps_the_owner()
     {
         Assert.SkipUnless(!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess, "Needs root");

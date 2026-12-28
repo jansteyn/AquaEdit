@@ -273,7 +273,8 @@ public sealed class TextBuffer : IDisposable
 
     /// <summary>
     /// Writes the document to a temporary file next to the target and then swaps it in, so a failed
-    /// save leaves the old file as it was. Edits are refused until this finishes.
+    /// save leaves the old file as it was. Where swapping is not possible the finished file is copied over
+    /// the target, and kept if that fails. Edits are refused until this finishes.
     /// </summary>
     public async Task SaveAsync(string path, IProgress<double>? progress = null, CancellationToken cancellationToken = default)
     {
@@ -298,7 +299,9 @@ public sealed class TextBuffer : IDisposable
                 }
                 catch (UnauthorizedAccessException) when (isReplacing)
                 {
-                    // The file may be writable although its folder is not.
+                    // The file may be writable although its folder is not. Check before writing it all again.
+                    TryDelete(temporary);
+                    OpenForOverwriting(target).Dispose();
                     temporary = Path.Combine(Path.GetTempPath(), Path.GetFileName(temporary));
                     written = Write(snapshot, temporary, isReplacing, progress, cancellationToken);
                     return (written, ReadDiskState(temporary), false);
@@ -361,7 +364,7 @@ public sealed class TextBuffer : IDisposable
         string temporary, string target, (long Length, DateTime) written, NewlineIndex index, List<Edit> undo, List<Edit> redo)
     {
         // Opened first: if this is refused, nothing has changed yet.
-        await using (var output = new FileStream(target, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1))
+        await using (var output = OpenForOverwriting(target))
         {
             var oldRecoveryFile = _recoveryFile;
             _recoveryFile = temporary;
@@ -386,6 +389,9 @@ public sealed class TextBuffer : IDisposable
         }
         return ReadDiskState(target);
     }
+
+    private static FileStream OpenForOverwriting(string path) =>
+        new(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1);
 
     /// <summary>Makes a file that was just written the source of the document. The text stays the same.</summary>
     private void SwitchTo(string path, long length, NewlineIndex index, List<Edit> undo, List<Edit> redo)

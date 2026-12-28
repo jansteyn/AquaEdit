@@ -25,6 +25,7 @@ internal sealed class DisplayLine
     private readonly string _display;
     private readonly int[]? _cells; // display index of each column, when tabs make them differ
     private readonly TextLayout? _layout;
+    private double[]? _positions; // x of each display index of a laid-out line; empty if not known
     private TextLayout? _slice;
     private (int Start, int Length) _sliceRange;
 
@@ -97,13 +98,68 @@ internal sealed class DisplayLine
     {
         column = Math.Clamp(column, 0, Text.Length);
         var cell = _cells?[column] ?? column;
-        return _layout is null ? cell * _metrics.CellWidth : _layout.HitTestTextPosition(cell).X;
+        if (_layout is null)
+            return cell * _metrics.CellWidth;
+        return Positions is { Length: > 0 } known ? known[cell] : _layout.HitTestTextPosition(cell).X;
+    }
+
+    private double[] Positions => _positions ??= MeasurePositions(_layout!, _display.Length) ?? [];
+
+    /// <summary>
+    /// Reads every position in one pass, because asking the layout for one scans the line again. Returns
+    /// null for right-to-left text, where positions do not simply add up.
+    /// </summary>
+    private static double[]? MeasurePositions(TextLayout layout, int length)
+    {
+        if (layout.TextLines.Count != 1)
+            return null;
+
+        var positions = new double[length + 1];
+        Array.Fill(positions, double.NaN);
+        double x = 0;
+        var start = 0;
+        foreach (var run in layout.TextLines[0].TextRuns)
+        {
+            if (run is ShapedTextRun shaped)
+            {
+                if (shaped.BidiLevel % 2 != 0)
+                    return null;
+                var glyphs = shaped.ShapedBuffer;
+                for (var i = 0; i < glyphs.Length; i++)
+                {
+                    var index = start + glyphs[i].GlyphCluster - glyphs[0].GlyphCluster;
+                    if (index < 0 || index > length)
+                        return null;
+                    if (double.IsNaN(positions[index]))
+                        positions[index] = x;
+                    x += glyphs[i].GlyphAdvance;
+                }
+            }
+            else if (run is not TextEndOfLine)
+            {
+                return null;
+            }
+            start += run.Length;
+        }
+
+        if (Math.Abs(x - layout.TextLines[0].WidthIncludingTrailingWhitespace) > 0.5)
+            return null;
+        positions[length] = x;
+        for (var i = 1; i < length; i++)
+        {
+            if (double.IsNaN(positions[i]))
+                positions[i] = positions[i - 1]; // inside a character made of several chars
+        }
+        return positions;
     }
 
     /// <summary>The columns between two x positions, or all of them if their order on screen may differ.</summary>
-    public (int First, int Last) ColumnsBetween(double from, double to) => _layout is null
+    public (int First, int Last) ColumnsBetween(double from, double to) => IsLeftToRight
         ? (Math.Max(0, ColumnAt(from) - 1), Math.Min(Text.Length, ColumnAt(to) + 1))
         : (0, Text.Length);
+
+    /// <summary>False if finding a position is slow and the order on screen may differ.</summary>
+    public bool IsLeftToRight => _layout is null || Positions.Length > 0;
 
     public int ColumnAt(double x)
     {

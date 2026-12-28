@@ -440,6 +440,40 @@ public sealed class UiTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void Positions_in_a_line_match_the_text_layout()
+    {
+        var metrics = new TextMetrics(new Avalonia.Media.Typeface("Consolas, monospace"), 14, 8, 18, 14, 4, false, Avalonia.Media.Brushes.Black);
+        foreach (var text in new[] { "😀a 漢字 b ", "e\u0301x👩‍👩‍👧y", "한국어 कि ffi", "שלום abc 😀", "abc שלום 12", "😀" })
+        {
+            var line = new DisplayLine(new LineText(text, false), metrics);
+            using var layout = metrics.CreateLayout(text);
+            for (var column = 0; column <= text.Length; column++)
+                Assert.Equal(layout.HitTestTextPosition(column).X, line.XOf(column), 0.01);
+            Assert.Equal(!text.Contains('ש'), line.IsLeftToRight);
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("😀")]
+    [InlineData("שלום")]
+    public async Task Many_matches_on_lines_with_other_scripts_draw_quickly(string start)
+    {
+        var (window, _) = await OpenAsync(string.Concat(Enumerable.Repeat(start + new string('a', 990) + "\n", 60)));
+        window.Main.Search.SearchText = "a";
+        await WaitFor(() => window.Main.Search.Status.StartsWith("1 of"));
+        Draw(window);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 5; i++)
+        {
+            window.GetVisualDescendants().OfType<TextView>().Single().InvalidateVisual();
+            Draw(window);
+        }
+        TestContext.Current.SendDiagnosticMessage($"redraw ms: {watch.ElapsedMilliseconds / 5}");
+        Assert.InRange(watch.ElapsedMilliseconds / 5, 0, 1000);
+        await CloseAsync(window);
+    }
+
+    [AvaloniaFact]
     public void Line_separators_inside_a_line_do_not_break_it_when_drawn()
     {
         var metrics = new TextMetrics(new Avalonia.Media.Typeface("Consolas, monospace"), 14, 8, 18, 14, 4, false, Avalonia.Media.Brushes.Black);
