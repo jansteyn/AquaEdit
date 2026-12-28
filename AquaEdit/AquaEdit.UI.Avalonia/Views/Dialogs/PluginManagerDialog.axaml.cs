@@ -1,21 +1,11 @@
-using Avalonia.ReactiveUI;
-using AquaEdit.UI.Avalonia.ViewModels;
-using ReactiveUI;
-using System;
-using System.Reactive.Disposables;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
 
 namespace AquaEdit.UI.Avalonia.Views.Dialogs;
 
-public partial class PluginManagerDialog : ReactiveWindow<PluginManagerViewModel>
+public partial class PluginManagerDialog : Window
 {
-    public PluginManagerDialog()
-    {
-        InitializeComponent();
+    public PluginManagerDialog() => InitializeComponent();
 
-        this.WhenActivated(disposables =>
-        {
-            ViewModel?.CloseCommand.Subscribe(_ => Close())
-                .DisposeWith(disposables);
-        });
-    }
+    private void OnClose(object? sender, RoutedEventArgs e) => Close();
 }

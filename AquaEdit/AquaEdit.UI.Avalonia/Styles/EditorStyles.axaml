@@ -1,43 +1,24 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  
-  <!-- Editor-specific styles -->
-  <Style Selector="TextBox.editor">
-    <Setter Property="FontFamily" Value="Consolas,Courier New,Monaco,monospace" />
-    <Setter Property="FontSize" Value="14" />
-    <Setter Property="Padding" Value="8,4" />
-    <Setter Property="AcceptsReturn" Value="True" />
-    <Setter Property="AcceptsTab" Value="True" />
-    <Setter Property="TextWrapping" Value="NoWrap" />
-  </Style>
+  <Styles.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="EditorSelectionBrush" Color="#ADD6FF" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="EditorSelectionBrush" Color="#264F78" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+      <StreamGeometry x:Key="CloseIcon">M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z</StreamGeometry>
+      <StreamGeometry x:Key="PreviousIcon">M15.41,16.58L10.83,12L15.41,7.41L14,6L8,12L14,18L15.41,16.58Z</StreamGeometry>
+      <StreamGeometry x:Key="NextIcon">M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z</StreamGeometry>
+    </ResourceDictionary>
+  </Styles.Resources>
 
-  <!-- Line number styling -->
-  <Style Selector="TextBlock.line-number">
-    <Setter Property="FontFamily" Value="Consolas,Courier New,Monaco,monospace" />
-    <Setter Property="FontSize" Value="14" />
-    <Setter Property="Foreground" Value="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
-    <Setter Property="TextAlignment" Value="Right" />
-    <Setter Property="Padding" Value="8,2" />
-  </Style>
-
-  <!-- Tab button styling -->
-  <Style Selector="Button.tab-button">
+  <Style Selector="Button.tab-close">
     <Setter Property="Background" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="0,0,1,0" />
-    <Setter Property="Padding" Value="12,8" />
-  </Style>
-
-  <Style Selector="Button.tab-button:pointerover">
-    <Setter Property="Background" Value="{DynamicResource SystemControlHighlightListLowBrush}" />
-  </Style>
-
-  <Style Selector="Button.tab-button:pressed">
-    <Setter Property="Background" Value="{DynamicResource SystemControlHighlightListMediumBrush}" />
-  </Style>
-
-  <!-- Menu icon sizing -->
-  <Style Selector="MenuItem PathIcon">
-    <Setter Property="Width" Value="16" />
-    <Setter Property="Height" Value="16" />
+    <Setter Property="Padding" Value="4" />
+    <Setter Property="VerticalAlignment" Value="Center" />
   </Style>
 </Styles>

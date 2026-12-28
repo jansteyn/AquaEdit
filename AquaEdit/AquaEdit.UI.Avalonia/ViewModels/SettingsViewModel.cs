@@ -1,216 +1,48 @@
+using AquaEdit.Core;
+using AquaEdit.UI.Avalonia.Services;
 using ReactiveUI;
-using System;
-using System.Collections.ObjectModel;
-using System.Reactive;
-using System.Text;
 
 namespace AquaEdit.UI.Avalonia.ViewModels;
 
-/// <summary>
-/// ViewModel for application settings dialog
-/// </summary>
-public class SettingsViewModel : ViewModelBase
+/// <summary>An editable copy of the settings, applied only on OK or Apply.</summary>
+public sealed class SettingsViewModel : ViewModelBase
 {
-    private string _fontFamily = "Consolas";
-    private int _fontSize = 14;
-    private int _tabSize = 4;
-    private bool _insertSpaces = true;
-    private bool _wordWrap;
-    private bool _showLineNumbers = true;
-    private bool _showWhitespace;
-    private string _theme = "System";
-    private string _defaultEncoding = "UTF-8";
-    private bool _autoSave;
-    private int _autoSaveInterval = 5;
-    private int _windowCacheSize = 10;
-    private long _windowSize = 16;
+    private readonly Action<AppSettings> _apply;
+    private AppSettings _edited;
 
-    public string FontFamily
+    public SettingsViewModel(AppSettings settings, Action<AppSettings> apply)
     {
-        get => _fontFamily;
-        set => this.RaiseAndSetIfChanged(ref _fontFamily, value);
+        _edited = settings;
+        _apply = apply;
+        AvailableFonts = [.. new[] { "Consolas", "Cascadia Mono", "Courier New", "DejaVu Sans Mono", "Fira Code", "JetBrains Mono", "Menlo", "Monaco", "Source Code Pro" }
+            .Append(settings.FontFamily).Distinct()];
     }
 
-    public int FontSize
+    public IReadOnlyList<string> AvailableFonts { get; }
+    public IReadOnlyList<string> AvailableThemes { get; } = ["System", "Light", "Dark"];
+    public IReadOnlyList<string> AvailableEncodings { get; } = [.. DocumentEncoding.All.Select(e => e.Name)];
+
+    public string FontFamily { get => _edited.FontFamily; set => Set(_edited with { FontFamily = value ?? _edited.FontFamily }); }
+    public decimal? FontSize { get => _edited.FontSize; set => Set(_edited with { FontSize = (int)(value ?? _edited.FontSize) }); }
+    public decimal? TabSize { get => _edited.TabSize; set => Set(_edited with { TabSize = (int)(value ?? _edited.TabSize) }); }
+    public bool InsertSpaces { get => _edited.InsertSpaces; set => Set(_edited with { InsertSpaces = value }); }
+    public bool ShowLineNumbers { get => _edited.ShowLineNumbers; set => Set(_edited with { ShowLineNumbers = value }); }
+    public bool ShowWhitespace { get => _edited.ShowWhitespace; set => Set(_edited with { ShowWhitespace = value }); }
+    public string Theme { get => _edited.Theme; set => Set(_edited with { Theme = value ?? _edited.Theme }); }
+    public string DefaultEncoding { get => _edited.DefaultEncoding; set => Set(_edited with { DefaultEncoding = value ?? _edited.DefaultEncoding }); }
+    public bool AutoSave { get => _edited.AutoSave; set => Set(_edited with { AutoSave = value }); }
+    public decimal? AutoSaveMinutes { get => _edited.AutoSaveMinutes; set => Set(_edited with { AutoSaveMinutes = (int)(value ?? _edited.AutoSaveMinutes) }); }
+    public decimal? WindowCacheSize { get => _edited.WindowCacheSize; set => Set(_edited with { WindowCacheSize = (int)(value ?? _edited.WindowCacheSize) }); }
+    public decimal? WindowSizeMegabytes { get => _edited.WindowSizeMegabytes; set => Set(_edited with { WindowSizeMegabytes = (int)(value ?? _edited.WindowSizeMegabytes) }); }
+
+    public void Apply() => _apply(_edited);
+    public void Reset() => Set(new AppSettings());
+
+    private void Set(AppSettings edited)
     {
-        get => _fontSize;
-        set => this.RaiseAndSetIfChanged(ref _fontSize, value);
-    }
-
-    public int TabSize
-    {
-        get => _tabSize;
-        set => this.RaiseAndSetIfChanged(ref _tabSize, value);
-    }
-
-    public bool InsertSpaces
-    {
-        get => _insertSpaces;
-        set => this.RaiseAndSetIfChanged(ref _insertSpaces, value);
-    }
-
-    public bool WordWrap
-    {
-        get => _wordWrap;
-        set => this.RaiseAndSetIfChanged(ref _wordWrap, value);
-    }
-
-    public bool ShowLineNumbers
-    {
-        get => _showLineNumbers;
-        set => this.RaiseAndSetIfChanged(ref _showLineNumbers, value);
-    }
-
-    public bool ShowWhitespace
-    {
-        get => _showWhitespace;
-        set => this.RaiseAndSetIfChanged(ref _showWhitespace, value);
-    }
-
-    public string Theme
-    {
-        get => _theme;
-        set => this.RaiseAndSetIfChanged(ref _theme, value);
-    }
-
-    public string DefaultEncoding
-    {
-        get => _defaultEncoding;
-        set => this.RaiseAndSetIfChanged(ref _defaultEncoding, value);
-    }
-
-    public bool AutoSave
-    {
-        get => _autoSave;
-        set => this.RaiseAndSetIfChanged(ref _autoSave, value);
-    }
-
-    public int AutoSaveInterval
-    {
-        get => _autoSaveInterval;
-        set => this.RaiseAndSetIfChanged(ref _autoSaveInterval, value);
-    }
-
-    public int WindowCacheSize
-    {
-        get => _windowCacheSize;
-        set => this.RaiseAndSetIfChanged(ref _windowCacheSize, value);
-    }
-
-    public long WindowSize
-    {
-        get => _windowSize;
-        set => this.RaiseAndSetIfChanged(ref _windowSize, value);
-    }
-
-    public ObservableCollection<string> AvailableFonts { get; }
-    public ObservableCollection<string> AvailableThemes { get; }
-    public ObservableCollection<string> AvailableEncodings { get; }
-
-    // Commands
-    public ReactiveCommand<Unit, Unit> ApplyCommand { get; }
-    public ReactiveCommand<Unit, Unit> OkCommand { get; }
-    public ReactiveCommand<Unit, Unit> CancelCommand { get; }
-    public ReactiveCommand<Unit, Unit> ResetToDefaultsCommand { get; }
-
-    public SettingsViewModel()
-    {
-        AvailableFonts = new ObservableCollection<string>
-        {
-            "Consolas",
-            "Courier New",
-            "Monaco",
-            "Fira Code",
-            "Source Code Pro",
-            "JetBrains Mono"
-        };
-
-        AvailableThemes = new ObservableCollection<string>
-        {
-            "System",
-            "Light",
-            "Dark"
-        };
-
-        AvailableEncodings = new ObservableCollection<string>
-        {
-            "UTF-8",
-            "UTF-16",
-            "UTF-32",
-            "ASCII",
-            "ISO-8859-1"
-        };
-
-        ApplyCommand = ReactiveCommand.Create(
-            Apply,
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        OkCommand = ReactiveCommand.Create(
-            Ok,
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        CancelCommand = ReactiveCommand.Create(
-            () => { },
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        ResetToDefaultsCommand = ReactiveCommand.Create(
-            ResetToDefaults,
-            outputScheduler: RxApp.MainThreadScheduler);
-
-        LoadSettings();
-    }
-
-    /// <summary>
-    /// Loads settings from configuration
-    /// </summary>
-    private void LoadSettings()
-    {
-        // Would load from config file
-        // For now, using defaults
-    }
-
-    /// <summary>
-    /// Applies settings without closing dialog
-    /// </summary>
-    private void Apply()
-    {
-        SaveSettings();
-    }
-
-    /// <summary>
-    /// Applies settings and closes dialog
-    /// </summary>
-    private void Ok()
-    {
-        SaveSettings();
-    }
-
-    /// <summary>
-    /// Saves settings to configuration
-    /// </summary>
-    private void SaveSettings()
-    {
-        // Would save to config file
-        // For now, placeholder
-    }
-
-    /// <summary>
-    /// Resets all settings to defaults
-    /// </summary>
-    private void ResetToDefaults()
-    {
-        FontFamily = "Consolas";
-        FontSize = 14;
-        TabSize = 4;
-        InsertSpaces = true;
-        WordWrap = false;
-        ShowLineNumbers = true;
-        ShowWhitespace = false;
-        Theme = "System";
-        DefaultEncoding = "UTF-8";
-        AutoSave = false;
-        AutoSaveInterval = 5;
-        WindowCacheSize = 10;
-        WindowSize = 16;
+        if (_edited == edited)
+            return;
+        _edited = edited;
+        this.RaisePropertyChanged(string.Empty); // every property reads from the record
     }
 }

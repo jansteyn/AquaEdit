@@ -1,33 +1,38 @@
 # AquaEdit
-AquaEdit is a simple editor for very large files(>2GB) for 64 bit Windows machines.
 
-License
--------
+AquaEdit is a text editor for very large files. It maps files into memory a piece at a time instead of loading them, so a file can be much larger than the computer's memory. It is built with Avalonia for Windows, Linux and macOS.
 
-AquaEdit is distributed under the [MIT License](http://opensource.org/licenses/MIT).
+## Features
 
-Features
---------
+- Opens files of many gigabytes, with quick scrolling and Go to Line
+- Editing with undo and redo; nothing touches the file until you save
+- Saves to a temporary file first, so a failed save does not lose your text
+- Keeps the file's encoding and line endings (UTF-8, UTF-16 and ISO-8859-1)
+- Find and replace, with regular expressions
+- Tabs, light and dark themes, optional auto-save
+- Plugins
 
-- Supports very large files (greater than 2GB)
-- 64-bit Windows compatibility
-- Simple and intuitive user interface
-- Fast and efficient file handling
-- Basic text editing functionalities (cut, copy, paste, find, replace)
-- Lightweight and minimalistic design
-- No installation required (portable application)
+## Good to know
 
-Getting Started
-----------------
-1. Download the latest version of AquaEdit from the [releases page](https://github.com/jansteyn/AquaEdit/releases).
-2. Extract the downloaded ZIP file to a desired location on your computer.
-3. Run `AquaEdit.exe` from the extracted folder to start the application.
-4. Open a large file by clicking on "File" > "Open" and selecting your file.
-5. Start editing!
-6. Save your changes by clicking on "File" > "Save".
-7. Close the application when you're done.
-8. For more detailed instructions and tips, refer to the [User Guide](https://github.com/jansteyn/AquaEdit/wiki).
+- Opening a file reads it once from start to end to find the lines, so the time depends on the disk.
+- Saving writes a complete new copy, so it needs free disk space equal to the size of the file.
+- Lines longer than 256 KB are shown only up to that point. The rest is kept when you save.
+- A single copy is limited to 64 MB of text.
 
+## Build and run
 
+You need the [.NET 11 SDK](https://dotnet.microsoft.com/download).
 
+```
+cd AquaEdit
+dotnet run --project AquaEdit.UI.Avalonia.Desktop
+dotnet run --project AquaEdit.Tests
+```
 
+To open files at startup, add their paths after `--`.
+
+See [docs/architecture.md](AquaEdit/docs/architecture.md) for how it works.
+
+## License
+
+AquaEdit is distributed under the [MIT License](LICENSE).
