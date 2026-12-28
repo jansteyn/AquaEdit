@@ -24,6 +24,7 @@ public sealed class MainViewModel : ViewModelBase
     private int _busyProgress;
     private string _message = "Ready";
     private int _untitledCount;
+    private int _autoSaveHolds;
 
     public MainViewModel(IShell shell, SettingsStore store)
     {
@@ -268,6 +269,7 @@ public sealed class MainViewModel : ViewModelBase
 
     public async Task<bool> SaveAsync(EditorViewModel editor)
     {
+        using var hold = HoldAutoSave();
         if (editor.FilePath is not { } path)
             return await SaveAsAsync(editor);
 
@@ -282,6 +284,7 @@ public sealed class MainViewModel : ViewModelBase
 
     private async Task<bool> SaveAsAsync(EditorViewModel editor)
     {
+        using var hold = HoldAutoSave();
         if (await _shell.PickFileToSaveAsync(editor.FilePath ?? editor.FileName + ".txt") is not { } path)
             return false;
         path = Path.GetFullPath(path);
@@ -318,10 +321,22 @@ public sealed class MainViewModel : ViewModelBase
         Message = "All files saved";
     }
 
+    /// <summary>Keeps auto-save from writing while the user is being asked what to do with a document.</summary>
+    private AutoSaveHold HoldAutoSave()
+    {
+        _autoSaveHolds++;
+        return new AutoSaveHold(this);
+    }
+
+    private readonly struct AutoSaveHold(MainViewModel main) : IDisposable
+    {
+        public void Dispose() => main._autoSaveHolds--;
+    }
+
     /// <summary>Saves changed files that already have a path. Called by the auto-save timer.</summary>
     public async Task AutoSaveAsync()
     {
-        if (IsBusy)
+        if (IsBusy || _autoSaveHolds > 0)
             return;
         foreach (var document in Documents.Where(d => d.IsDirty && d.FilePath is not null).ToList())
         {
@@ -333,40 +348,52 @@ public sealed class MainViewModel : ViewModelBase
     }
 
     /// <summary>Closes a document, asking about unsaved changes. Returns false if it stays open.</summary>
-    private async Task<bool> CloseAsync(EditorViewModel editor)
+    private Task<bool> CloseAsync(EditorViewModel editor) => CloseAsync([editor]);
+
+    /// <summary>
+    /// Asks about all of them before saving or closing any, so that cancelling the last question leaves
+    /// everything as it was.
+    /// </summary>
+    private async Task<bool> CloseAsync(IReadOnlyList<EditorViewModel> editors)
     {
-        if (editor.IsDirty)
+        using var hold = HoldAutoSave();
+        var toSave = new List<EditorViewModel>();
+        foreach (var editor in editors.Where(e => e.IsDirty))
         {
             ActiveEditor = editor;
             var choice = await _shell.AskToSaveAsync(editor.FileName);
-            if (choice == UnsavedChoice.Cancel || (choice == UnsavedChoice.Save && !await SaveAsync(editor)))
+            if (choice == UnsavedChoice.Cancel)
+                return false;
+            if (choice == UnsavedChoice.Save)
+                toSave.Add(editor);
+        }
+
+        foreach (var editor in toSave)
+        {
+            if (!await SaveAsync(editor))
                 return false;
         }
 
+        foreach (var editor in editors)
+            Remove(editor);
+        return true;
+    }
+
+    private void Remove(EditorViewModel editor)
+    {
         var index = Documents.IndexOf(editor);
         if (index < 0)
-            return true;
+            return;
         if (ActiveEditor == editor)
             ActiveEditor = Documents.Count == 1 ? null : Documents[index == 0 ? 1 : index - 1];
         Documents.Remove(editor);
         _plugins.NotifyDocumentClosed();
         _plugins.ActiveBuffer = ActiveEditor?.Buffer;
         editor.Dispose();
-        return true;
     }
 
     /// <summary>Asks about every unsaved document. Returns false if the user wants to stay.</summary>
-    public async Task<bool> CloseAllAsync()
-    {
-        if (IsBusy)
-            return false;
-        foreach (var document in Documents.ToList())
-        {
-            if (!await CloseAsync(document))
-                return false;
-        }
-        return true;
-    }
+    public async Task<bool> CloseAllAsync() => !IsBusy && await CloseAsync([.. Documents]);
 
     private void AddRecentFile(string path)
     {

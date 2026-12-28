@@ -39,6 +39,7 @@ public sealed class TextView : Control
     private readonly Dictionary<long, DisplayLine> _lines = [];
     private readonly DispatcherTimer _caretTimer;
     private readonly ImeClient _ime;
+    private readonly Dictionary<long, int[]?> _columnOffsets = [];
     private TextSnapshot? _linesFrom;
     private TextMetrics? _metrics;
     private bool _caretVisible = true;
@@ -163,6 +164,7 @@ public sealed class TextView : Control
         if (_linesFrom != snapshot || _lines.Count > 1000)
         {
             _lines.Clear();
+            _columnOffsets.Clear();
             _linesFrom = snapshot;
         }
         if (!_lines.TryGetValue(line, out var display))
@@ -201,6 +203,7 @@ public sealed class TextView : Control
                 editor.CaretMoved += OnCaretMoved;
             }
             _lines.Clear();
+            _columnOffsets.Clear();
             _linesFrom = null;
             _widestLine = 0;
             InvalidateVisual();
@@ -326,28 +329,49 @@ public sealed class TextView : Control
         if (editor.HighlightedSnapshot != snapshot || editor.Highlights.Count == 0)
             return;
 
-        var matches = editor.Highlights;
-        var from = snapshot.GetLineStart(editor.TopLine);
-        var to = snapshot.GetLineEnd(lastLine);
+        for (var line = editor.TopLine; line <= lastLine; line++)
+        {
+            // Only what is on screen: a single long line can hold any number of matches.
+            var display = GetLine(line);
+            var (firstColumn, lastColumn) = display.ColumnsBetween(editor.HorizontalOffset, editor.HorizontalOffset + TextAreaWidth);
+            if (!_columnOffsets.TryGetValue(line, out var offsets))
+                _columnOffsets[line] = offsets = snapshot.GetColumnOffsets(line);
+            var lineStart = snapshot.GetLineStart(line);
+            var from = lineStart + (offsets?[firstColumn] ?? firstColumn);
+            var to = lineStart + (offsets?[lastColumn] ?? lastColumn);
+
+            for (var i = FirstEndingAfter(editor.Highlights, from); i < editor.Highlights.Count && editor.Highlights[i].Offset < to; i++)
+            {
+                var match = editor.Highlights[i];
+                FillSpan(context, HighlightBrush, display.XOf(ColumnOf(match.Offset - lineStart)),
+                    display.XOf(ColumnOf(match.Offset + match.Length - lineStart)), (line - editor.TopLine) * Metrics.LineHeight, textLeft);
+            }
+
+            int ColumnOf(long offset)
+            {
+                var within = (int)Math.Clamp(offset, 0, offsets?[^1] ?? display.Text.Length);
+                if (offsets is null)
+                    return within;
+                var column = Array.BinarySearch(offsets, within);
+                if (column < 0)
+                    return ~column;
+                return column > 0 && offsets[column - 1] == within ? column - 1 : column; // the start of a surrogate pair
+            }
+        }
+    }
+
+    private static int FirstEndingAfter(IReadOnlyList<SearchMatch> matches, long offset)
+    {
         int low = 0, high = matches.Count;
         while (low < high)
         {
             var middle = (low + high) / 2;
-            if (matches[middle].Offset < from)
+            if (matches[middle].Offset + matches[middle].Length <= offset)
                 low = middle + 1;
             else
                 high = middle;
         }
-
-        // A screen of text rarely holds more; the limit keeps searches such as "a" quick to draw.
-        for (var i = low; i < matches.Count && i < low + 2000 && matches[i].Offset < to; i++)
-        {
-            var start = snapshot.GetPosition(matches[i].Offset);
-            var end = snapshot.GetPosition(matches[i].Offset + matches[i].Length);
-            var display = GetLine(start.Line);
-            FillSpan(context, HighlightBrush, display.XOf(start.Column), display.XOf(end.Column),
-                (start.Line - editor.TopLine) * Metrics.LineHeight, textLeft);
-        }
+        return low;
     }
 
     private void FillSpan(DrawingContext context, IBrush brush, double from, double to, double y, double textLeft)

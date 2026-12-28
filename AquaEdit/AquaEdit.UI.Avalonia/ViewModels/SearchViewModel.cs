@@ -17,7 +17,10 @@ public sealed class SearchViewModel : ViewModelBase
     public MainViewModel Main { get; }
     private CancellationTokenSource? _running;
     private List<SearchMatch> _matches = [];
-    private bool _isCapped;
+
+    // The part of the document that _matches covers completely. The rest is searched when it is needed.
+    private long _from;
+    private long _to;
 
     // The match last shown and the selection that made. In a line too long to show, the selection alone
     // cannot tell which match it was.
@@ -93,6 +96,7 @@ public sealed class SearchViewModel : ViewModelBase
     {
         Cancel();
         _matches = [];
+        _from = _to = 0;
         _current = null;
         _resultsFor = null;
         Status = "";
@@ -123,8 +127,8 @@ public sealed class SearchViewModel : ViewModelBase
             return;
         }
 
-        if (await SearchAsync(editor))
-            GoTo(editor, IndexFrom(editor.Snapshot.GetOffset(editor.SelectionStart)));
+        if (await SearchAsync(editor) && await NextAsync(editor, editor.Snapshot.GetOffset(editor.SelectionStart)) is { } index)
+            GoTo(editor, index);
     }
 
     /// <summary>Makes the results match the current text and query. Returns false if there is nothing to show.</summary>
@@ -133,38 +137,109 @@ public sealed class SearchViewModel : ViewModelBase
         var snapshot = editor.Snapshot;
         var query = Query;
         if (_resultsFor is { } known && known.Snapshot == snapshot && known.Query == query)
-            return _matches.Count > 0;
+            return _matches.Count > 0 || _from > 0 || _to < snapshot.Length;
 
         Clear();
         if (await FindAsync(editor, query, from: 0) is not { } results)
             return false;
 
-        _matches = [.. results.Matches];
-        _isCapped = results.IsCapped;
         _resultsFor = (snapshot, query);
-        editor.SetHighlights(snapshot, _matches);
+        AddLater(editor, results);
         if (_matches.Count == 0)
             Status = "No matches";
         return _matches.Count > 0;
     }
 
-    /// <summary>Adds the next matches to a capped list. Returns false if that was cancelled or failed.</summary>
-    private async Task<bool> ExtendAsync(EditorViewModel editor, SearchQuery query, long from)
+    /// <summary>
+    /// Index of the first match at or after an offset, wrapping to the start of the document. Searches
+    /// further if needed. Returns null if there is none or the search did not finish.
+    /// </summary>
+    private async Task<int?> NextAsync(EditorViewModel editor, long offset)
     {
-        if (await FindAsync(editor, query, from) is not { } results)
+        for (var hasWrapped = false; ;)
         {
-            _resultsFor = null; // search again next time
-            return false;
-        }
+            if (offset < _from || offset > _to)
+                StartAt(offset);
+            var index = CountBefore(offset);
+            if (index < _matches.Count)
+                return index;
 
+            if (_to < editor.Snapshot.Length)
+            {
+                if (await FindAsync(editor, Query, _to) is not { } results)
+                    return SearchAgainNextTime();
+                AddLater(editor, results);
+            }
+            else if (!hasWrapped)
+            {
+                hasWrapped = true;
+                offset = 0;
+            }
+            else
+            {
+                Status = "No more matches";
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Index of the last match before an offset, wrapping to the end. See <see cref="NextAsync"/>.</summary>
+    private async Task<int?> PreviousAsync(EditorViewModel editor, long offset)
+    {
+        for (var hasWrapped = false; ;)
+        {
+            if (offset < _from || offset > _to)
+                StartAt(offset);
+            var index = CountBefore(offset) - 1;
+            if (index >= 0)
+                return index;
+
+            if (_from > 0)
+            {
+                if (await FindAsync(editor, Query, _from, backward: true) is not { } results)
+                    return SearchAgainNextTime();
+                // The offset may have been inside a match, so these can reach into the known part.
+                var limit = _matches.Count > 0 ? _matches[0].Offset : long.MaxValue;
+                _matches.InsertRange(0, results.Matches.Where(m => m.Offset + m.Length <= limit));
+                _from = results.IsCapped ? results.Matches[0].Offset : 0;
+                if (_matches.Count > 0)
+                    _to = Math.Max(_to, _matches[^1].Offset + _matches[^1].Length);
+                editor.SetHighlights(editor.Snapshot, _matches);
+            }
+            else if (!hasWrapped)
+            {
+                hasWrapped = true;
+                offset = editor.Snapshot.Length;
+            }
+            else
+            {
+                Status = "No more matches";
+                return null;
+            }
+        }
+    }
+
+    private void StartAt(long offset)
+    {
+        _matches.Clear();
+        _from = _to = offset;
+    }
+
+    private void AddLater(EditorViewModel editor, SearchResults results)
+    {
         _matches.AddRange(results.Matches);
-        _isCapped = results.IsCapped;
+        _to = results.IsCapped ? _matches[^1].Offset + _matches[^1].Length : editor.Snapshot.Length;
         editor.SetHighlights(editor.Snapshot, _matches);
-        return true;
+    }
+
+    private int? SearchAgainNextTime()
+    {
+        _resultsFor = null;
+        return null;
     }
 
     /// <summary>Runs one search and shows its progress. Returns null if it was cancelled, failed or is out of date.</summary>
-    private async Task<SearchResults?> FindAsync(EditorViewModel editor, SearchQuery query, long from)
+    private async Task<SearchResults?> FindAsync(EditorViewModel editor, SearchQuery query, long from, bool backward = false)
     {
         Cancel();
         var snapshot = editor.Snapshot;
@@ -175,7 +250,9 @@ public sealed class SearchViewModel : ViewModelBase
         {
             // Reports are queued, so the last ones can arrive after the search has finished.
             var progress = new PercentProgress(p => { if (_running == running && IsSearching) Status = $"Searching… {p}%"; });
-            var results = await SearchEngine.FindAllAsync(snapshot, query, MaxResults, progress, running.Token, from);
+            var results = backward
+                ? await SearchEngine.FindLastAsync(snapshot, query, MaxResults, from, progress, running.Token)
+                : await SearchEngine.FindAllAsync(snapshot, query, MaxResults, progress, running.Token, from);
             return _running == running && editor.Snapshot == snapshot ? results : null;
         }
         catch (OperationCanceledException)
@@ -197,8 +274,8 @@ public sealed class SearchViewModel : ViewModelBase
         }
     }
 
-    /// <summary>First match at or after the offset, wrapping to the start.</summary>
-    private int IndexFrom(long offset)
+    /// <summary>How many of the known matches start before the offset.</summary>
+    private int CountBefore(long offset)
     {
         int low = 0, high = _matches.Count;
         while (low < high)
@@ -209,14 +286,16 @@ public sealed class SearchViewModel : ViewModelBase
             else
                 high = middle;
         }
-        return low == _matches.Count ? 0 : low;
+        return low;
     }
 
     private void GoTo(EditorViewModel editor, int index)
     {
         editor.SelectRange(_matches[index].Offset, _matches[index].Length);
         _current = (index, editor.Anchor, editor.Caret);
-        Status = $"{index + 1:N0} of {(_isCapped ? "the first " : "")}{_matches.Count:N0}";
+        Status = _from > 0
+            ? $"Match on line {editor.Snapshot.GetPosition(_matches[index].Offset).Line + 1:N0}" // its number is not known
+            : $"{index + 1:N0} of {(_to < editor.Snapshot.Length ? "the first " : "")}{_matches.Count:N0}";
     }
 
     private int? CurrentIndex(EditorViewModel editor) =>
@@ -227,21 +306,12 @@ public sealed class SearchViewModel : ViewModelBase
         if (Main.ActiveEditor is not { } editor || !await SearchAsync(editor))
             return;
 
-        if (CurrentIndex(editor) is { } current)
-        {
-            var last = _matches[^1];
-            if (forward && _isCapped && current == _matches.Count - 1
-                && !await ExtendAsync(editor, Query, last.Offset + last.Length))
-                return;
-            GoTo(editor, (current + (forward ? 1 : _matches.Count - 1)) % _matches.Count);
-            return;
-        }
-
-        var offset = editor.Snapshot.GetOffset(forward ? editor.SelectionEnd : editor.SelectionStart);
-        var index = IndexFrom(offset);
-        if (!forward)
-            index = _matches[index].Offset < offset || index == 0 ? _matches.Count - 1 : index - 1;
-        GoTo(editor, index);
+        var current = CurrentIndex(editor) is { } known ? _matches[known] : (SearchMatch?)null;
+        var index = forward
+            ? await NextAsync(editor, current is { } from ? from.Offset + from.Length : editor.Snapshot.GetOffset(editor.SelectionEnd))
+            : await PreviousAsync(editor, current?.Offset ?? editor.Snapshot.GetOffset(editor.SelectionStart));
+        if (index is { } found)
+            GoTo(editor, found);
     }
 
     /// <summary>Replaces the selected match and moves on, or just finds the next one if none is selected.</summary>
@@ -251,13 +321,14 @@ public sealed class SearchViewModel : ViewModelBase
             return;
 
         var (start, length) = editor.SelectedRange();
-        var index = CurrentIndex(editor) ?? IndexFrom(start);
+        var current = CurrentIndex(editor);
+        if ((current ?? await NextAsync(editor, start)) is not { } index)
+            return;
         var match = _matches[index];
         if (match.Offset != start || match.Length != length)
         {
-            var wasCurrent = CurrentIndex(editor) is not null;
             GoTo(editor, index);
-            if (wasCurrent)
+            if (current is not null)
                 Status = TooFarMessage;
             return;
         }
@@ -279,16 +350,12 @@ public sealed class SearchViewModel : ViewModelBase
         _matches.RemoveAt(index);
         for (var i = index; i < _matches.Count; i++)
             _matches[i] = _matches[i] with { Offset = _matches[i].Offset + change };
+        _to += change;
         _resultsFor = (editor.Snapshot, query);
         editor.SetHighlights(editor.Snapshot, _matches);
 
-        if (_isCapped && index == _matches.Count && !await ExtendAsync(editor, query, start + length + change))
-            return;
-
-        if (_matches.Count > 0)
-            GoTo(editor, index % _matches.Count);
-        else
-            Status = "No more matches";
+        if (await NextAsync(editor, start + length + change) is { } next)
+            GoTo(editor, next);
     }
 
     private async Task ReplaceAllAsync()

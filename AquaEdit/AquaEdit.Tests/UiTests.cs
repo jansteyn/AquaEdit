@@ -239,7 +239,7 @@ public sealed class UiTests : IDisposable
     [InlineData(true)]
     public async Task Cut_removes_only_what_was_copied(bool edit)
     {
-        var shell = new SlowClipboardShell();
+        var shell = new FakeShell();
         var main = new MainViewModel(shell, new SettingsStore(Path.Combine(_folder, "settings.json")));
         var path = Path.Combine(_folder, "file.txt");
         File.WriteAllText(path, "one two three");
@@ -257,8 +257,56 @@ public sealed class UiTests : IDisposable
         Assert.Equal(edit ? "xone two three" : "two three", Text(editor));
     }
 
-    private sealed class SlowClipboardShell : IShell
+    private async Task<(MainViewModel Main, EditorViewModel First, EditorViewModel Second)> OpenTwoChangedAsync(FakeShell shell)
     {
+        var main = new MainViewModel(shell, new SettingsStore(Path.Combine(_folder, "settings.json")));
+        foreach (var name in new[] { "1.txt", "2.txt" })
+        {
+            File.WriteAllText(Path.Combine(_folder, name), name);
+            await main.OpenFileAsync(Path.Combine(_folder, name));
+            main.ActiveEditor!.Insert("x");
+        }
+        return (main, main.Documents[0], main.Documents[1]);
+    }
+
+    [AvaloniaFact]
+    public async Task Cancelling_exit_keeps_every_document()
+    {
+        var answers = new Queue<UnsavedChoice>([UnsavedChoice.Discard, UnsavedChoice.Cancel]);
+        var shell = new FakeShell { AskToSave = _ => Task.FromResult(answers.Dequeue()) };
+        var (main, first, second) = await OpenTwoChangedAsync(shell);
+        Assert.False(await main.CloseAllAsync());
+        Assert.Equal([first, second], main.Documents);
+        Assert.Equal("x1.txt", Text(first));
+
+        answers = new Queue<UnsavedChoice>([UnsavedChoice.Discard, UnsavedChoice.Save]);
+        Assert.True(await main.CloseAllAsync());
+        Assert.Empty(main.Documents);
+        Assert.Equal("1.txt", File.ReadAllText(Path.Combine(_folder, "1.txt")));
+        Assert.Equal("x2.txt", File.ReadAllText(Path.Combine(_folder, "2.txt")));
+    }
+
+    [AvaloniaFact]
+    public async Task Auto_save_waits_while_a_question_is_open()
+    {
+        var answer = new TaskCompletionSource<UnsavedChoice>();
+        var shell = new FakeShell { AskToSave = _ => answer.Task };
+        var (main, first, second) = await OpenTwoChangedAsync(shell);
+        ((System.Windows.Input.ICommand)main.CloseDocumentCommand).Execute(second);
+        await main.AutoSaveAsync();
+        Assert.True(first.IsDirty);
+        answer.SetResult(UnsavedChoice.Discard);
+        await WaitFor(() => main.Documents.Count == 1);
+        Assert.Equal("2.txt", File.ReadAllText(Path.Combine(_folder, "2.txt")));
+
+        await main.AutoSaveAsync();
+        Assert.False(first.IsDirty);
+        Assert.True(await main.CloseAllAsync());
+    }
+
+    private sealed class FakeShell : IShell
+    {
+        public Func<string, Task<UnsavedChoice>> AskToSave { get; init; } = _ => Task.FromResult(UnsavedChoice.Cancel);
         public TaskCompletionSource Finish { get; } = new();
         public string? Copied { get; private set; }
 
@@ -273,12 +321,131 @@ public sealed class UiTests : IDisposable
         public Task<string?> PickFileToSaveAsync(string? currentPath) => Task.FromResult<string?>(null);
         public Task ShowErrorAsync(string title, string message) => throw new InvalidOperationException(message);
         public Task<bool> ConfirmAsync(string title, string message, string confirmText) => Task.FromResult(true);
-        public Task<UnsavedChoice> AskToSaveAsync(string fileName) => Task.FromResult(UnsavedChoice.Cancel);
+        public Task<UnsavedChoice> AskToSaveAsync(string fileName) => AskToSave(fileName);
         public Task<long?> AskForLineAsync(GoToLineViewModel viewModel) => Task.FromResult<long?>(null);
         public Task ShowSettingsAsync(SettingsViewModel viewModel) => Task.CompletedTask;
         public Task ShowPluginsAsync(PluginManagerViewModel viewModel) => Task.CompletedTask;
         public Task ShowAboutAsync(AboutViewModel viewModel) => Task.CompletedTask;
         public void Close() { }
+    }
+
+    [AvaloniaFact]
+    public async Task Typing_at_the_visible_end_of_a_long_line_is_refused()
+    {
+        var content = new string('x', 600_000);
+        var (window, editor) = await OpenAsync(content);
+        window.KeyPressQwerty(OperatingSystem.IsMacOS() ? PhysicalKey.ArrowRight : PhysicalKey.End, OperatingSystem.IsMacOS() ? Command : RawInputModifiers.None);
+        window.KeyTextInput("a");
+        window.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
+        Assert.Equal(content, Text(editor));
+        Assert.Contains("too long to edit", window.Main.Message);
+        window.KeyPressQwerty(PhysicalKey.ArrowLeft, RawInputModifiers.None);
+        window.KeyTextInput("a");
+        Assert.Equal(content.Insert(TextSnapshot.MaxLineBytes - 1, "a"), Text(editor));
+        await CloseAsync(window);
+    }
+
+    [AvaloniaFact]
+    public async Task Saving_gives_the_focus_back_to_where_it_was()
+    {
+        var (window, editor) = await OpenAsync("text");
+        var view = window.GetVisualDescendants().OfType<TextView>().Single();
+        window.KeyPressQwerty(PhysicalKey.F, Command);
+        await WaitFor(() => window.GetVisualDescendants().OfType<TextBox>().Any(t => t.Name == "SearchBox" && t.IsFocused));
+        var search = window.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "SearchBox");
+
+        view.Focus();
+        window.KeyTextInput("a");
+        window.KeyPressQwerty(PhysicalKey.S, Command);
+        await WaitFor(() => !editor.IsDirty && !window.Main.IsBusy);
+        Assert.True(view.IsFocused);
+        window.KeyTextInput("b");
+        Assert.Equal("abtext", Text(editor));
+
+        search.Focus();
+        window.KeyPressQwerty(PhysicalKey.S, Command);
+        await WaitFor(() => !editor.IsDirty && !window.Main.IsBusy);
+        Assert.True(search.IsFocused);
+        await CloseAsync(window);
+    }
+
+    [AvaloniaFact]
+    public async Task Find_works_from_the_caret_past_the_result_limit()
+    {
+        var (window, editor) = await OpenAsync(string.Concat(Enumerable.Repeat("foo\n", 20)));
+        var search = window.Main.Search;
+        var next = (System.Windows.Input.ICommand)search.FindNextCommand;
+        var previous = (System.Windows.Input.ICommand)search.FindPreviousCommand;
+        search.MaxResults = 3;
+        search.SearchText = "foo";
+        await WaitFor(() => search.Status == "1 of the first 3");
+
+        editor.MoveTo(new TextPosition(10, 1));
+        await Go(next, 11);
+        await Go(previous, 10);
+        await Go(previous, 9);
+        editor.MoveTo(new TextPosition(18, 0));
+        await Go(next, 18);
+        await Go(next, 19);
+        await Go(next, 0); // wraps
+        Assert.StartsWith("1 of", search.Status);
+        await Go(previous, 19); // and back
+        for (var line = 18; line >= 0; line--)
+            await Go(previous, line);
+
+        editor.MoveTo(new TextPosition(15, 0));
+        search.ReplaceText = "bar";
+        await Go((System.Windows.Input.ICommand)search.ReplaceCommand, 15);
+        await Go((System.Windows.Input.ICommand)search.ReplaceCommand, 16);
+        Assert.Equal("bar", editor.Snapshot.GetLine(15).Text);
+        await CloseAsync(window);
+
+        async Task Go(System.Windows.Input.ICommand command, long line)
+        {
+            command.Execute(null);
+            await WaitFor(() => !search.IsSearching && editor.SelectionStart == new TextPosition(line, 0) && editor.HasSelection);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Many_matches_on_one_long_line_draw_quickly()
+    {
+        var (window, editor) = await OpenAsync("é" + new string('a', 250_000));
+        window.Main.Search.SearchText = "a";
+        await WaitFor(() => window.Main.Search.Status.StartsWith("1 of"));
+        Draw(window);
+        var view = window.GetVisualDescendants().OfType<TextView>().Single();
+        view.ScrollTo(0, 100_000);
+        Draw(window);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        view.InvalidateVisual();
+        Draw(window);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 50_000_000);
+
+        // Matches far into the line are highlighted too.
+        var highlighted = Pixels();
+        editor.SetHighlights(null, []);
+        Assert.NotEqual(highlighted, Pixels());
+        await CloseAsync(window);
+
+        byte[] Pixels()
+        {
+            Dispatcher.UIThread.RunJobs();
+            using var frame = window.CaptureRenderedFrame();
+            using var stream = new MemoryStream();
+            frame!.Save(stream, new Avalonia.Media.Imaging.PngBitmapEncoderOptions());
+            return stream.ToArray();
+        }
+    }
+
+    [AvaloniaFact]
+    public void Line_separators_inside_a_line_do_not_break_it_when_drawn()
+    {
+        var metrics = new TextMetrics(new Avalonia.Media.Typeface("Consolas, monospace"), 14, 8, 18, 14, 4, false, Avalonia.Media.Brushes.Black);
+        var line = new DisplayLine(new LineText("ab\u0085cd\u2028ef\u2029gh\u0090i", false), metrics);
+        for (var column = 1; column <= line.Text.Length; column++)
+            Assert.True(line.XOf(column) > line.XOf(column - 1), $"column {column}");
     }
 
     [AvaloniaFact]

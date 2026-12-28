@@ -2,17 +2,23 @@ using AquaEdit.UI.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AquaEdit.UI.Avalonia.Views;
 
 public partial class MainView : UserControl
 {
     private MainViewModel? _main;
+    private Control? _lastFocused;
 
     public MainView()
     {
         InitializeComponent();
         DataContextChanged += (_, _) => Attach(DataContext as MainViewModel);
+
+        // Remembered here, because the focus is already gone when the progress overlay covers everything.
+        Editor.AddHandler(GotFocusEvent, (_, e) => _lastFocused = e.Source as Control, handledEventsToo: true);
+        SearchPanel.AddHandler(GotFocusEvent, (_, e) => _lastFocused = e.Source as Control, handledEventsToo: true);
     }
 
     private void Attach(MainViewModel? main)
@@ -35,9 +41,9 @@ public partial class MainView : UserControl
     {
         var isSearchClosing = e.PropertyName == nameof(MainViewModel.IsSearchVisible) && !_main!.IsSearchVisible;
         var isIdleAgain = e.PropertyName == nameof(MainViewModel.IsBusy) && !_main!.IsBusy;
-        if (isIdleAgain && _main!.IsSearchVisible)
+        if (isIdleAgain && _main!.IsSearchVisible && _lastFocused is { } last && SearchPanel.IsVisualAncestorOf(last))
         {
-            Dispatcher.UIThread.Post(SearchPanel.FocusSearchBox);
+            Dispatcher.UIThread.Post(() => last.Focus());
             return;
         }
         if (e.PropertyName == nameof(MainViewModel.ActiveEditor) || isSearchClosing || isIdleAgain)

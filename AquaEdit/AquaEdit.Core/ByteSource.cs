@@ -58,6 +58,7 @@ internal abstract class ByteSource
 
     protected NewlineIndex Index { get; }
     public abstract long Length { get; }
+    public long TotalNewlines => Index.Total;
 
     /// <summary>Fills the whole destination, or throws.</summary>
     public abstract void Read(long offset, Span<byte> destination);

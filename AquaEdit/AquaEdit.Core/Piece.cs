@@ -38,8 +38,8 @@ internal sealed class Piece
         length == 0 ? null : Create(source, start, length, source.CountNewlines(start, length));
 
     // Split halves also get a fresh priority; reusing the old one would let the tree degrade into a list.
-    private static Piece Create(ByteSource source, long start, long length, long newlines) =>
-        new(source, start, length, newlines, Random.Shared.Next(), null, null);
+    public static Piece? Create(ByteSource source, long start, long length, long newlines) =>
+        length == 0 ? null : new(source, start, length, newlines, Random.Shared.Next(), null, null);
 
     private Piece With(Piece? left, Piece? right) => new(Source, Start, Length, Newlines, _priority, left, right);
 

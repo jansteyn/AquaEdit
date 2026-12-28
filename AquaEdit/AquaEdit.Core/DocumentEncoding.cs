@@ -86,6 +86,35 @@ public sealed class DocumentEncoding
         return position;
     }
 
+    /// <summary>
+    /// The byte position of every char and of the end, or null if each char is one byte. Both halves of a
+    /// surrogate pair get the position of the character.
+    /// </summary>
+    internal int[]? GetCharOffsets(ReadOnlySpan<byte> bytes)
+    {
+        var count = Encoding.GetCharCount(bytes);
+        if (count == bytes.Length)
+            return null;
+
+        var offsets = new int[count + 1];
+        var position = 0;
+        for (var i = 0; i < count;)
+        {
+            var units = 1;
+            var size = UnitSize;
+            if (IsUtf8)
+            {
+                Rune.DecodeFromUtf8(bytes[position..], out var rune, out size);
+                units = rune.Utf16SequenceLength;
+            }
+            for (var unit = 0; unit < units && i < count; unit++)
+                offsets[i++] = position;
+            position += size;
+        }
+        offsets[count] = bytes.Length;
+        return offsets;
+    }
+
     /// <summary>Length of the longest prefix that does not end in the middle of a character.</summary>
     internal int TrimToCharBoundary(ReadOnlySpan<byte> bytes)
     {

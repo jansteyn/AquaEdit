@@ -48,6 +48,33 @@ public class SearchTests
     }
 
     [Fact]
+    public async Task Regex_that_matches_half_an_emoji_treats_it_as_one_character()
+    {
+        foreach (var encoding in new[] { DocumentEncoding.Utf8, DocumentEncoding.Utf16Le })
+        {
+            using var buffer = Create("😀aé\nb😀é", encoding);
+            var query = new SearchQuery(@"[^\x00-\x7F]", UseRegex: true);
+            Assert.Equal(["0:😀", "0:é", "1:😀", "1:é"], Found(buffer, query));
+            var first = SearchEngine.Find(buffer.Snapshot, query, cancellationToken: Token).First();
+            Assert.Equal("?", SearchEngine.GetReplacement(buffer.Snapshot, query, first, "?"));
+
+            // Matches only the second half.
+            Assert.Equal(["0:😀", "1:😀"], Found(buffer, new SearchQuery(@"\uDE00", UseRegex: true)));
+            Assert.Equal(4, await buffer.ReplaceAllAsync(query, "?", cancellationToken: Token));
+            Assert.Equal("?a?\r\nb??", buffer.Snapshot.GetText(0, buffer.Length));
+        }
+    }
+
+    [Fact]
+    public async Task Last_matches_before_an_offset_are_found()
+    {
+        using var buffer = Create("a a a a a");
+        var results = await SearchEngine.FindLastAsync(buffer.Snapshot, new SearchQuery("a"), 2, 6, cancellationToken: Token);
+        Assert.Equal([2L, 4L], results.Matches.Select(m => m.Offset));
+        Assert.True(results.IsCapped);
+    }
+
+    [Fact]
     public async Task Results_are_capped()
     {
         using var buffer = Create(new string('a', 100));

@@ -26,6 +26,9 @@ public sealed class TextBuffer : IDisposable
     private bool _busy;
     private (long Length, DateTime Written) _diskState;
 
+    /// <summary>The complete text, kept after a save that could only write part of the real file.</summary>
+    private string? _recoveryFile;
+
     private TextBuffer(DocumentEncoding encoding, string newLine, BufferOptions options)
     {
         Encoding = encoding;
@@ -63,8 +66,9 @@ public sealed class TextBuffer : IDisposable
 
         return Task.Run(() =>
         {
-            var diskState = ReadDiskState(path);
-            var file = MappedFile.OpenAndIndex(path, options, out var encoding, progress, cancellationToken);
+            var target = ResolveLink(path);
+            var diskState = ReadDiskState(target);
+            var file = MappedFile.OpenAndIndex(target, options, out var encoding, progress, cancellationToken);
             try
             {
                 var snapshot = SnapshotOf(file, encoding);
@@ -84,10 +88,15 @@ public sealed class TextBuffer : IDisposable
         }, cancellationToken);
     }
 
-    private static TextSnapshot SnapshotOf(MappedFile file, DocumentEncoding encoding)
+    /// <summary>The path a symbolic link leads to. File sizes and dates are otherwise those of the link itself.</summary>
+    private static string ResolveLink(string path) =>
+        new FileInfo(path).LinkTarget is null ? path : File.ResolveLinkTarget(path, returnFinalTarget: true)!.FullName;
+
+    /// <summary>Does not read the file, which may be locked for a moment just after a save.</summary>
+    internal static TextSnapshot SnapshotOf(MappedFile file, DocumentEncoding encoding)
     {
         long preamble = encoding.Preamble.Length;
-        return new TextSnapshot(Piece.Create(file, preamble, file.Length - preamble), encoding);
+        return new TextSnapshot(Piece.Create(file, preamble, file.Length - preamble, file.TotalNewlines), encoding);
     }
 
     private static string DetectNewLine(TextSnapshot snapshot)
@@ -244,8 +253,17 @@ public sealed class TextBuffer : IDisposable
     }
 
     /// <summary>True if another program changed the file since it was opened or saved.</summary>
-    public bool HasChangedOnDisk() =>
-        FilePath is not null && File.Exists(FilePath) && ReadDiskState(FilePath) != _diskState;
+    public bool HasChangedOnDisk()
+    {
+        try
+        {
+            return FilePath is not null && File.Exists(FilePath) && ReadDiskState(ResolveLink(FilePath)) != _diskState;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false; // saving will report what is wrong
+        }
+    }
 
     private static (long, DateTime) ReadDiskState(string path)
     {
@@ -261,62 +279,137 @@ public sealed class TextBuffer : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ThrowIfBusy();
-        _busy = true;
-
         path = Path.GetFullPath(path);
-        var target = new FileInfo(path).LinkTarget is null
-            ? path
-            : File.ResolveLinkTarget(path, returnFinalTarget: true)!.FullName;
+        var target = ResolveLink(path);
         var temporary = Path.Combine(Path.GetDirectoryName(target)!, $".{Path.GetFileName(target)}.{Guid.NewGuid():N}.tmp");
+
+        _busy = true;
         try
         {
             var snapshot = Snapshot;
-            var (index, diskState) = await Task.Run(() =>
+            var (index, diskState, canSwap) = await Task.Run(() =>
             {
-                var written = Write(snapshot, temporary, progress, cancellationToken);
-                if (!OperatingSystem.IsWindows() && File.Exists(target))
-                    File.SetUnixFileMode(temporary, File.GetUnixFileMode(target));
-                return (written, ReadDiskState(temporary));
+                var isReplacing = File.Exists(target);
+                var keepsOwner = true;
+                NewlineIndex written;
+                try
+                {
+                    written = Write(snapshot, temporary, isReplacing, progress, cancellationToken);
+                }
+                catch (UnauthorizedAccessException) when (isReplacing)
+                {
+                    // The file may be writable although its folder is not.
+                    temporary = Path.Combine(Path.GetTempPath(), Path.GetFileName(temporary));
+                    written = Write(snapshot, temporary, isReplacing, progress, cancellationToken);
+                    return (written, ReadDiskState(temporary), false);
+                }
+
+                if (!OperatingSystem.IsWindows() && isReplacing)
+                {
+                    keepsOwner = UnixOwner.TryCopy(target, temporary);
+                    if (keepsOwner)
+                        File.SetUnixFileMode(temporary, File.GetUnixFileMode(target));
+                }
+                return (written, ReadDiskState(temporary), keepsOwner);
             }, cancellationToken);
 
             var (undo, redo) = await Task.Run(CopyHistoryToMemory, cancellationToken);
 
-            // Windows will not replace a file while it is mapped.
-            _file?.Release();
-            try
+            if (canSwap)
             {
-                MoveIntoPlace(temporary, target);
+                // Windows will not replace a file while it is mapped.
+                _file?.Release();
+                try
+                {
+                    MoveIntoPlace(temporary, target);
+                }
+                catch
+                {
+                    _file?.TryReopen();
+                    throw;
+                }
             }
-            catch
+            else
             {
-                _file?.TryReopen();
-                throw;
+                diskState = await OverwriteAsync(temporary, target, diskState, index, undo, redo);
             }
 
             // From here on the document is the new file, even if another program keeps it locked for now.
-            _file = MappedFile.OpenSaved(target, diskState.Item1, index, _options);
-            _undo.Clear();
-            _undo.AddRange(undo);
-            _redo.Clear();
-            _redo.AddRange(redo);
-            _savedAt = _undo.LastOrDefault();
+            var oldRecoveryFile = _recoveryFile;
+            _recoveryFile = null;
             _savedStateLost = false;
-            _canExtendLastEdit = false;
             _diskState = diskState;
             FilePath = path;
-            SetRoot(SnapshotOf(_file, Encoding).Root);
+            _savedAt = undo.LastOrDefault();
+            SwitchTo(target, diskState.Item1, index, undo, redo);
+            if (oldRecoveryFile is not null)
+                TryDelete(oldRecoveryFile);
         }
         finally
         {
             _busy = false;
-            TryDelete(temporary);
+            if (temporary != _recoveryFile)
+                TryDelete(temporary);
         }
     }
 
-    private static NewlineIndex Write(TextSnapshot snapshot, string path, IProgress<double>? progress, CancellationToken token)
+    /// <summary>
+    /// Copies the finished temporary file over the target, for when swapping would change the owner or is
+    /// not allowed. The document uses the temporary file meanwhile, so a failure half way loses nothing.
+    /// </summary>
+    private async Task<(long, DateTime)> OverwriteAsync(
+        string temporary, string target, (long Length, DateTime) written, NewlineIndex index, List<Edit> undo, List<Edit> redo)
     {
+        // Opened first: if this is refused, nothing has changed yet.
+        await using (var output = new FileStream(target, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1))
+        {
+            var oldRecoveryFile = _recoveryFile;
+            _recoveryFile = temporary;
+            _savedStateLost = true;
+            SwitchTo(temporary, written.Length, index, undo, redo);
+            if (oldRecoveryFile is not null)
+                TryDelete(oldRecoveryFile);
+            try
+            {
+                await Task.Run(() =>
+                {
+                    using var input = new FileStream(temporary, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+                    input.CopyTo(output, 1024 * 1024);
+                    output.SetLength(written.Length);
+                    output.Flush(flushToDisk: true);
+                });
+            }
+            catch (Exception ex)
+            {
+                throw new IOException($"{target} may be incomplete: {ex.Message} The complete text is in {temporary}.", ex);
+            }
+        }
+        return ReadDiskState(target);
+    }
+
+    /// <summary>Makes a file that was just written the source of the document. The text stays the same.</summary>
+    private void SwitchTo(string path, long length, NewlineIndex index, List<Edit> undo, List<Edit> redo)
+    {
+        var old = _file;
+        _file = MappedFile.OpenSaved(path, length, index, _options);
+        old?.Release();
+        _undo.Clear();
+        _undo.AddRange(undo);
+        _redo.Clear();
+        _redo.AddRange(redo);
+        _canExtendLastEdit = false;
+        SetRoot(SnapshotOf(_file, Encoding).Root);
+    }
+
+    private static NewlineIndex Write(
+        TextSnapshot snapshot, string path, bool isPrivate, IProgress<double>? progress, CancellationToken token)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 1 };
+        if (isPrivate && !OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; // the real mode is set once it is complete
+
         var index = new NewlineIndex(snapshot.Encoding);
-        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1);
+        using var stream = new FileStream(path, options);
         stream.Write(snapshot.Encoding.Preamble);
         index.Append(snapshot.Encoding.Preamble);
 

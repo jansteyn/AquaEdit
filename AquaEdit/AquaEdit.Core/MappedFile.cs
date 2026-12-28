@@ -45,8 +45,7 @@ internal sealed unsafe class MappedFile : ByteSource, IDisposable
     public static MappedFile OpenAndIndex(
         string path, BufferOptions options, out DocumentEncoding encoding, IProgress<double>? progress, CancellationToken token)
     {
-        var length = new FileInfo(path).Length;
-        encoding = DetectEncoding(path, length);
+        encoding = DetectEncoding(path, out var length);
         var index = new NewlineIndex(encoding);
         var file = new MappedFile(path, length, index, options);
         try
@@ -71,9 +70,10 @@ internal sealed unsafe class MappedFile : ByteSource, IDisposable
         }
     }
 
-    private static DocumentEncoding DetectEncoding(string path, long length)
+    private static DocumentEncoding DetectEncoding(string path, out long length)
     {
         using var stream = OpenStream(path);
+        length = stream.Length;
         var sample = new byte[(int)Math.Min(64 * 1024, length)];
         var read = stream.ReadAtLeast(sample, sample.Length, throwOnEndOfStream: false);
         return DocumentEncoding.Detect(sample.AsSpan(0, read), length);

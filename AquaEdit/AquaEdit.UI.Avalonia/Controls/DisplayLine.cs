@@ -51,7 +51,8 @@ internal sealed class DisplayLine
     private static (string, int[]?) Expand(string text, TextMetrics metrics)
     {
         var hasTab = text.Contains('\t');
-        if (!hasTab && !metrics.ShowWhitespace && !text.AsSpan().ContainsAnyInRange('\0', '\u001F') && !text.Contains('\u007F'))
+        if (!hasTab && !metrics.ShowWhitespace && !text.AsSpan().ContainsAnyInRange('\0', '\u001F') && !text.AsSpan().ContainsAnyInRange('\u007F', '\u009F')
+            && !text.AsSpan().ContainsAny('\u2028', '\u2029'))
             return (text, null);
 
         var display = new StringBuilder(text.Length + 16);
@@ -76,6 +77,12 @@ internal sealed class DisplayLine
                 case '\u007F':
                     display.Append('\u2421');
                     break;
+                case '\u0085' or '\u2028' or '\u2029':
+                    display.Append('\u2424'); // these would break the line in two when drawn
+                    break;
+                case > '\u007F' and < '\u00A0':
+                    display.Append('\u2426'); // control characters without a symbol of their own
+                    break;
                 default:
                     display.Append(c);
                     break;
@@ -92,6 +99,11 @@ internal sealed class DisplayLine
         var cell = _cells?[column] ?? column;
         return _layout is null ? cell * _metrics.CellWidth : _layout.HitTestTextPosition(cell).X;
     }
+
+    /// <summary>The columns between two x positions, or all of them if their order on screen may differ.</summary>
+    public (int First, int Last) ColumnsBetween(double from, double to) => _layout is null
+        ? (Math.Max(0, ColumnAt(from) - 1), Math.Min(Text.Length, ColumnAt(to) + 1))
+        : (0, Text.Length);
 
     public int ColumnAt(double x)
     {

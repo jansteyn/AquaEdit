@@ -84,6 +84,12 @@ public sealed class TextSnapshot
         return new TextPosition(line, Encoding.Encoding.GetCharCount(bytes, 0, within));
     }
 
+    /// <summary>
+    /// For each column of the line and for its end, the byte offset from the start of the line. Null if
+    /// every column is one byte.
+    /// </summary>
+    public int[]? GetColumnOffsets(long line) => Encoding.GetCharOffsets(ReadLineBytes(line, out _));
+
     public string GetText(long offset, long length)
     {
         var bytes = new byte[checked((int)length)];

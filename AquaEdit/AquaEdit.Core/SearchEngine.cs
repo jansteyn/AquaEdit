@@ -39,6 +39,28 @@ public static class SearchEngine
             return new SearchResults(matches, false);
         }, cancellationToken);
 
+    /// <summary>Finds the last <paramref name="limit"/> matches that start before an offset.</summary>
+    public static Task<SearchResults> FindLastAsync(
+        TextSnapshot snapshot, SearchQuery query, int limit, long before,
+        IProgress<double>? progress = null, CancellationToken cancellationToken = default) =>
+        Task.Run(() =>
+        {
+            var matches = new Queue<SearchMatch>();
+            var isCapped = false;
+            foreach (var match in Find(snapshot, query, null, progress, cancellationToken))
+            {
+                if (match.Offset >= before)
+                    break;
+                if (matches.Count == limit)
+                {
+                    matches.Dequeue();
+                    isCapped = true;
+                }
+                matches.Enqueue(match);
+            }
+            return new SearchResults([.. matches], isCapped);
+        }, cancellationToken);
+
     /// <summary>
     /// Finds matches in document order. With a regex, <paramref name="replacement"/> may use groups such as
     /// <c>$1</c> and each match carries its expanded text.
@@ -94,7 +116,10 @@ public static class SearchEngine
             {
                 // Look again at the tail, where a match may continue into the next part.
                 offsets = new OffsetMap(encoding, buffer, end, text.Length);
-                next = position + offsets.ToByte(Math.Max(1, text.Length - (query.Text.Length - 1)));
+                var tail = Math.Max(1, text.Length - (query.Text.Length - 1));
+                if (tail > 1 && SplitsPair(text, tail))
+                    tail--;
+                next = position + offsets.ToByte(tail);
                 if (found.Count > 0)
                     next = Math.Max(next, found[^1].Offset + found[^1].Length);
             }
@@ -116,9 +141,10 @@ public static class SearchEngine
         var position = snapshot.GetPosition(match.Offset);
         var line = snapshot.GetLine(position.Line).Text;
         var regex = new Regex(query.Text, query.CaseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase, RegexTimeout);
-        for (var found = regex.Match(line); found.Success && found.Index <= position.Column; found = found.NextMatch())
+        for (var found = regex.Match(line); found.Success && found.Index <= position.Column + 1; found = found.NextMatch())
         {
-            if (found.Index == position.Column && found.Length > 0)
+            var start = SplitsPair(line, found.Index) ? found.Index - 1 : found.Index;
+            if (start == position.Column && found.Length > 0)
                 return found.Result(replacement);
         }
         return null;
@@ -133,7 +159,7 @@ public static class SearchEngine
             if (next < 0)
                 return;
             at += next;
-            Add(at, query.Text.Length, null, origin, ref offsets, found);
+            Add(text, at, query.Text.Length, null, origin, ref offsets, found);
             at += query.Text.Length;
         }
     }
@@ -154,7 +180,7 @@ public static class SearchEngine
                 foreach (var match in regex.EnumerateMatches(text.AsSpan(lineStart, lineEnd - lineStart)))
                 {
                     if (match.Length > 0)
-                        Add(lineStart + match.Index, match.Length, null, origin, ref offsets, found);
+                        Add(text, lineStart + match.Index, match.Length, null, origin, ref offsets, found);
                 }
             }
             else
@@ -162,7 +188,7 @@ public static class SearchEngine
                 for (var match = regex.Match(text[lineStart..lineEnd]); match.Success; match = match.NextMatch())
                 {
                     if (match.Length > 0)
-                        Add(lineStart + match.Index, match.Length, match.Result(replacement), origin, ref offsets, found);
+                        Add(text, lineStart + match.Index, match.Length, match.Result(replacement), origin, ref offsets, found);
                 }
             }
 
@@ -170,27 +196,46 @@ public static class SearchEngine
         }
     }
 
-    private static void Add(int index, int length, string? replacement, long origin, ref OffsetMap offsets, List<SearchMatch> found)
+    /// <summary>
+    /// Adds a match. A regex can match half of a surrogate pair, such as an emoji; that counts as the whole
+    /// character, and the other half is not a second match.
+    /// </summary>
+    private static void Add(
+        string text, int index, int length, string? replacement, long origin, ref OffsetMap offsets, List<SearchMatch> found)
     {
+        var last = index + length;
+        if (SplitsPair(text, index))
+            index--;
+        if (SplitsPair(text, last))
+            last++;
+        if (index < offsets.Position)
+            return;
+
         var start = offsets.ToByte(index);
-        var end = offsets.ToByte(index + length);
+        var end = offsets.ToByte(last);
         if (end > start)
             found.Add(new SearchMatch(origin + start, end - start, replacement));
     }
+
+    private static bool SplitsPair(string text, int index) =>
+        index > 0 && index < text.Length && char.IsLowSurrogate(text[index]) && char.IsHighSurrogate(text[index - 1]);
 
     /// <summary>Turns ascending char positions of a decoded chunk into byte positions.</summary>
     private struct OffsetMap(DocumentEncoding encoding, byte[] bytes, int byteCount, int charCount)
     {
         private readonly bool _isOneToOne = byteCount == charCount;
         private int _byte;
-        private int _char;
+
+        /// <summary>The char position asked for last.</summary>
+        public int Position { get; private set; }
 
         public int ToByte(int index)
         {
+            var previous = Position;
+            Position = index;
             if (_isOneToOne)
                 return index;
-            _byte += encoding.GetByteLength(bytes.AsSpan(_byte, byteCount - _byte), index - _char);
-            _char = index;
+            _byte += encoding.GetByteLength(bytes.AsSpan(_byte, byteCount - _byte), index - previous);
             return _byte;
         }
     }

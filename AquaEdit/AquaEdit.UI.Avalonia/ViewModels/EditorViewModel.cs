@@ -11,6 +11,7 @@ namespace AquaEdit.UI.Avalonia.ViewModels;
 public sealed class EditorViewModel : ViewModelBase, IDisposable
 {
     private const int MaxClipboardBytes = 64 * 1024 * 1024;
+    private const string TooLongMessage = "This line is too long to edit past this point";
 
     private readonly string _untitledName;
     private int _desiredColumn;
@@ -81,8 +82,17 @@ public sealed class EditorViewModel : ViewModelBase, IDisposable
     {
         IsDirty = Buffer.IsDirty;
         _isAllSelected = false;
-        Caret = Clamp(Caret);
-        Anchor = Clamp(Anchor);
+        try
+        {
+            Caret = Clamp(Caret);
+            Anchor = Clamp(Anchor);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The file is locked, most likely just after a save that left the text as it was.
+            if (SelectionEnd.Line >= Snapshot.LineCount)
+                Caret = Anchor = new TextPosition(Snapshot.LineCount - 1, 0);
+        }
         this.RaisePropertyChanged(nameof(FilePath));
         this.RaisePropertyChanged(nameof(FileName));
         this.RaisePropertyChanged(nameof(SizeText));
@@ -282,6 +292,12 @@ public sealed class EditorViewModel : ViewModelBase, IDisposable
     /// <summary>Replaces the selection, or inserts at the caret.</summary>
     public void Insert(string text, bool isTyping = false)
     {
+        if (!HasSelection && Snapshot.GetLine(Caret.Line) is { IsTruncated: true } line && Caret.Column == line.Text.Length)
+        {
+            Message = TooLongMessage; // the text would go into the hidden part, out of sight
+            return;
+        }
+
         var (offset, length) = SelectedRange();
         Replace(offset, length, text, isTyping && length == 0);
     }
@@ -326,7 +342,7 @@ public sealed class EditorViewModel : ViewModelBase, IDisposable
         if (Caret.Column < line.Text.Length)
             DeleteBetween(Caret, After(Caret, byWord));
         else if (line.IsTruncated)
-            Message = "This line is too long to edit past this point";
+            Message = TooLongMessage;
         else if (Caret.Line < Snapshot.LineCount - 1)
             DeleteLineEnding(Caret.Line);
     }

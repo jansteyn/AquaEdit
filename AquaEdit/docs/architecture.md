@@ -22,7 +22,7 @@
 
 ### Saving
 
-The snapshot is written to a temporary file in the same folder and flushed. The original is then unmapped (Windows cannot replace a mapped file), replaced and mapped again. If replacing fails, the original is mapped again and nothing is lost. If another program has the file locked at that moment, reads fail until it lets go and then work again. The document is locked meanwhile.
+The snapshot is written to a temporary file in the same folder and flushed. The original is then unmapped (Windows cannot replace a mapped file), replaced and mapped again. If replacing fails, the original is mapped again and nothing is lost. A new temporary file is readable only by its owner until it has the original's permissions. On Linux and macOS it also gets the original's owner. If that is not allowed, or the folder is not writable, the finished temporary file is copied over the original instead; the document uses the temporary file meanwhile, and it is kept if the copy fails. If another program has the file locked at that moment, reads fail until it lets go and then work again. The document is locked meanwhile.
 
 Undo steps that refer to deleted parts of the old file are copied to memory first, up to 64 MB; older steps are dropped.
 
@@ -31,7 +31,7 @@ Undo steps that refer to deleted parts of the old file are copied to memory firs
 - Only the first 256 KB of a line are decoded for display and editing.
 - A regular expression matches within one line. In a line above 16 MB it cannot match across 16 MB parts.
 - Replace All is undone as one edit over the whole document. Because of the 64 MB limit above, saving after it drops the undo history of files larger than about 32 MB.
-- Find reads the whole document before it shows the first match, and looks up 100,000 matches at a time. Find Next and Replace fetch more when they reach the last one; Find Previous wraps to the last one found so far. Replace All has no such limit.
+- Find reads the whole document before it shows the first match, and looks up 100,000 matches at a time. Find Next, Find Previous and Replace fetch more from where they are, which can mean another pass through the file.
 - On Linux and macOS, if another program shortens a file while it is open, reading the missing part can end the process. This comes with memory mapping.
 
 ## Text control

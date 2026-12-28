@@ -282,6 +282,175 @@ public sealed class TextBufferTests : IDisposable
     }
 
     [Fact]
+    public async Task Opening_and_saving_through_a_link_uses_the_real_file()
+    {
+        var path = Write(string.Concat(Enumerable.Repeat("some text\n", 500)));
+        var link = Path.Combine(_folder, "link.txt");
+        try
+        {
+            File.CreateSymbolicLink(link, path);
+        }
+        catch (IOException) when (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Creating links needs a Windows privilege");
+        }
+
+        using var buffer = await TextBuffer.OpenAsync(link, cancellationToken: Token);
+        Assert.Equal(5000, buffer.Length);
+        Assert.False(buffer.HasChangedOnDisk());
+        buffer.Replace(0, 0, "x");
+        await buffer.SaveAsync(link, cancellationToken: Token);
+        Assert.False(buffer.HasChangedOnDisk());
+        Assert.Equal(5001, new FileInfo(path).Length);
+        Assert.NotNull(new FileInfo(link).LinkTarget);
+        Assert.Equal(link, buffer.FilePath);
+    }
+
+    [Fact]
+    public async Task Save_to_a_link_that_loops_leaves_the_document_editable()
+    {
+        var link = Path.Combine(_folder, "a");
+        try
+        {
+            File.CreateSymbolicLink(link, Path.Combine(_folder, "b"));
+            File.CreateSymbolicLink(Path.Combine(_folder, "b"), link);
+        }
+        catch (IOException) when (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Creating links needs a Windows privilege");
+        }
+
+        using var buffer = TextBuffer.CreateEmpty();
+        await Assert.ThrowsAnyAsync<IOException>(() => buffer.SaveAsync(link, cancellationToken: Token));
+        buffer.Replace(0, 0, "still editable");
+        await buffer.SaveAsync(Path.Combine(_folder, "c"), cancellationToken: Token);
+        Assert.False(buffer.IsDirty);
+    }
+
+    [Fact]
+    public void Switching_to_a_locked_file_with_a_byte_order_mark_does_not_read_it()
+    {
+        var index = new NewlineIndex(DocumentEncoding.Utf8Bom);
+        index.Append([0xEF, 0xBB, 0xBF, .. "a\nb\n"u8]);
+        using var missing = MappedFile.OpenSaved(Path.Combine(_folder, "missing"), 7, index, Tiny);
+        var snapshot = TextBuffer.SnapshotOf(missing, DocumentEncoding.Utf8Bom);
+        Assert.Equal(3, snapshot.LineCount);
+        Assert.Equal(4, snapshot.Length);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Save_succeeds_when_the_new_file_cannot_be_read_yet(bool byteOrderMark)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess, "Needs Unix permissions");
+        if (OperatingSystem.IsWindows())
+            return;
+
+        // A file one may only write cannot be opened again after the swap.
+        var path = Write([.. byteOrderMark ? new byte[] { 0xEF, 0xBB, 0xBF } : [], .. "one\ntwo"u8]);
+        var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        using var editor = new AquaEdit.UI.Avalonia.ViewModels.EditorViewModel(buffer);
+        editor.MoveTo(new TextPosition(1, 3));
+        editor.Insert("!");
+        File.SetUnixFileMode(path, UnixFileMode.UserWrite);
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.False(editor.IsDirty);
+        Assert.ThrowsAny<UnauthorizedAccessException>(() => All(buffer));
+
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        Assert.Equal("one\ntwo!", All(buffer));
+        Assert.Equal(new TextPosition(1, 4), editor.Caret);
+    }
+
+    [Fact]
+    public async Task Temporary_file_of_a_private_file_is_private()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Needs Unix permissions");
+        if (OperatingSystem.IsWindows())
+            return;
+
+        const UnixFileMode Private = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var path = Write("secret");
+        File.SetUnixFileMode(path, Private);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 0, "x");
+        var modes = new List<UnixFileMode>();
+#pragma warning disable CA1416 // the test has returned on Windows
+        var progress = new Immediate(() => modes.AddRange(Directory.GetFiles(_folder, ".*.tmp").Select(File.GetUnixFileMode)));
+#pragma warning restore CA1416
+        await buffer.SaveAsync(path, progress, Token);
+        Assert.Equal([Private], modes);
+        Assert.Equal(Private, File.GetUnixFileMode(path));
+    }
+
+    private sealed class Immediate(Action action) : IProgress<double>
+    {
+        public void Report(double value) => action();
+    }
+
+    [Fact]
+    public async Task File_in_a_folder_that_is_not_writable_can_be_saved()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess, "Needs Unix permissions");
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Combine(_folder, "fixed")).FullName;
+        var path = Path.Combine(folder, "file.txt");
+        File.WriteAllText(path, "one\ntwo\nthree\n");
+        File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+            buffer.Replace(4, 10, ""); // shorter than before
+            await buffer.SaveAsync(path, cancellationToken: Token);
+            Assert.Equal("one\n", File.ReadAllText(path));
+            Assert.False(buffer.IsDirty);
+            Assert.False(buffer.HasChangedOnDisk());
+            Assert.Equal("one\n", All(buffer));
+            buffer.Undo();
+            Assert.Equal("one\ntwo\nthree\n", All(buffer));
+            Assert.Empty(Directory.GetFiles(Path.GetTempPath(), ".file.txt.*.tmp"));
+
+            // Not writable either: nothing changes and the document stays usable.
+            File.SetUnixFileMode(path, UnixFileMode.UserRead);
+            await Assert.ThrowsAnyAsync<UnauthorizedAccessException>(() => buffer.SaveAsync(path, cancellationToken: Token));
+            Assert.Equal("one\n", File.ReadAllText(path));
+            Assert.Equal("one\ntwo\nthree\n", All(buffer));
+            Assert.True(buffer.IsDirty);
+            Assert.Empty(Directory.GetFiles(Path.GetTempPath(), ".file.txt.*.tmp"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public async Task Saving_as_root_keeps_the_owner()
+    {
+        Assert.SkipUnless(!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess, "Needs root");
+        var path = Write("text");
+        Run("chown", "1234:2345", path);
+        using var buffer = await TextBuffer.OpenAsync(path, cancellationToken: Token);
+        buffer.Replace(0, 0, "x");
+        await buffer.SaveAsync(path, cancellationToken: Token);
+        Assert.Equal("xtext", File.ReadAllText(path));
+        Assert.StartsWith("1234 2345", Run("stat", OperatingSystem.IsMacOS() ? "-f%u %g" : "-c%u %g", path));
+
+        static string Run(string program, params string[] arguments)
+        {
+            using var process = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(program, arguments) { RedirectStandardOutput = true })!;
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            Assert.Equal(0, process.ExitCode);
+            return output;
+        }
+    }
+
+    [Fact]
     public async Task Save_as_moves_the_document_to_the_new_file()
     {
         var path = Write("abc");
